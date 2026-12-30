@@ -3,7 +3,8 @@ from unittest.mock import patch,Mock
 import bot
 
 class Account(unittest.TestCase):
-    def test_read_only(self):
+    @patch("builtins.print")
+    def test_read_only(self,_):
         c=Mock(spec=["get_account_info","get_wallet_balance","get_positions"])
         c.get_account_info.return_value={"result":{"marginMode":"ISOLATED_MARGIN"}}
         c.get_wallet_balance.return_value={"result":{"list":[{"coin":[]}]}}

@@ -1,5 +1,6 @@
 """Read-only scanner. No order methods."""
 import sqlite3
+import extras
 import time
 from datetime import datetime,timezone,timedelta
 from statistics import mean
@@ -38,7 +39,7 @@ def context(t,oi,btc):
     if not 0<=float(t["ask1Price"])/float(t["bid1Price"])-1<=.0015: reasons.append("спред")
     return reasons
 
-def analyze(app,t,now,btc):
+def analyze(app,t,now,btc,plans=None):
     s=t["symbol"]
     kw=dict(category="linear",symbol=s)
     meta=app.market.get_instruments_info(**kw)["result"]["list"][0]
@@ -60,17 +61,28 @@ def analyze(app,t,now,btc):
     hits=score+2
     ready=bool(signal and hits==4 and not reasons)
     age=(now-int(meta["launchTime"]))/86400000
-    card=(f"PUMP DETECTED: {s}\n\nРост: {float(t['price24hPcnt']):+.2%}\nЦена: {t['lastPrice']} USDT"
-          f"\nОборот 24ч: {float(t['turnover24h']):,.0f} USDT\nТаймфрейм: {h}h · {meta['baseCoin']}"
-          f"\nКонтракт на Bybit: {age:.0f} дней\n\nТехника: {hits}/4 (рост, оборот, MFI, StochRSI)"
+    extra=""
+    if plans is not None:
+        extra=extras.fundamental(meta["baseCoin"])
+        if ready:
+            z=extras.risk(app,t,meta,signal)
+            if z:
+                plans[s]=z
+                extra+=f"\n🎯 Расчёт: вход {z[0]} · SL {z[1]} · TP {z[2]} · кол-во {z[3]}"
+            else:
+                ready=False
+                reasons.append("риск или лот")
+    card=(f"🚨 PUMP DETECTED: {s} 🚨\n\n📈 Рост: {float(t['price24hPcnt']):+.2%}\n💵 Цена: {t['lastPrice']} USDT"
+          f"\n💰 Оборот 24ч: {float(t['turnover24h']):,.0f} USDT\n⏱ Таймфрейм: {h}h\n🏷 Название: {meta['baseCoin']}"
+          f"\nКонтракт на Bybit: {age:.0f} дней\n{extra}\n\n⚡ Техника: {hits}/4 (рост, оборот, MFI, StochRSI)"
           f"\nMFI {m:.1f} · StochRSI {k:.1f}\nСопротивление: {max(row[2] for row in a[-21:-1])} (20 × 15m)"
           f"\nПоддержка: {level}\nПробой и ретест: {'да' if signal else 'нет'}"
           f"\nOI 15м: {change:+.2f}% · Funding: {float(t['fundingRate']):+.4%}"
-          f"\nBTC 1ч: {btc:+.2f}%\nФильтры: {', '.join(reasons) or 'нет блокировок'}"
-          f"\n{clock()}\n"+("SHORT подтверждён" if ready else "Наблюдение")+" · без ордера")
+          f"\n📊 BTC 1ч: {btc:+.2f}%\nФильтры: {', '.join(reasons) or 'нет блокировок'}"
+          f"\n🕐 {clock()}\n"+("SHORT подтверждён" if ready else "Наблюдение")+" · без ордера")
     return card,ready
 
-def scan(app):
+def scan(app,plans):
     now=int(app.market.get_server_time()["time"])
     b=app.candles("BTCUSDT",5,now)
     btc=float(b[-1][4]/b[-13][4]-1)*100
@@ -81,7 +93,7 @@ def scan(app):
             pool.append(t)
     for t in sorted(pool,key=lambda x:float(x["turnover24h"]),reverse=True)[:10]:
         try:
-            card,ready=analyze(app,t,now,btc)
+            card,ready=analyze(app,t,now,btc,plans)
         except Exception as e:
             card,ready="Ошибка данных: "+type(e).__name__,False
         if card:
@@ -93,7 +105,10 @@ def run(app):
         raise SystemExit("Нужны TG_TOKEN и личный TG_CHAT_ID")
     db=sqlite3.connect(app.ROOT/"panel.db")
     db.execute("create table if not exists events(s text,ready integer,ts real,card text)")
-    keys=[["Статус","Кандидаты"],["Сигналы","Настройки"],["Пауза","Продолжить"]]
+    extras.init(db)
+    plans={}
+    next_check=0
+    keys=[["Статус","Кандидаты"],["Баланс","Позиции"],["Сигналы","Журнал"],["Настройки","Интервал 60/180"],["Пример сигнала"],["Пауза","Продолжить"]]
     def send(text,link=None):
         markup={"keyboard":keys,"resize_keyboard":True}
         if link:
@@ -105,7 +120,7 @@ def run(app):
     it=None
     cards={}
     status="первый скан ещё не завершён"
-    send("ОБВАЛ 0.5.0 · Только наблюдение. "+("Пауза" if paused else "Сканер включён"))
+    send("ОБВАЛ 0.8.0 · Только наблюдение. "+("Пауза" if paused else "Сканер включён"))
     while True:
         try:
             for u in app.tg("getUpdates",offset=offset,timeout=0 if it else 3,allowed_updates=["message"]):
@@ -123,26 +138,49 @@ def run(app):
                 elif cmd=="Сигналы":
                     rows=db.execute("select card from events order by ts desc limit 3").fetchall()
                     send("\n\n".join(x[0] for x in rows) or "История пуста")
-                elif cmd=="Настройки":
-                    send("Рост ≥40%, оборот ≥10 млн USDT, откат <15%. До 10 монет. Только наблюдение.")
+                elif cmd in ("Баланс","Позиции"):
+                    try:
+                        msg=extras.private(app,cmd)
+                    except (Exception,SystemExit):
+                        msg="DEMO недоступен. Проверьте --account."
+                    send(msg[:4000])
+                elif cmd=="Журнал":
+                    rows=db.execute("select s,entry,sl,tp,q,state from paper order by rowid desc limit 10").fetchall()
+                    send("Виртуальные SHORT\n"+("\n".join(f"{s}: {state} вход {e} SL {sl} TP {tp} объём {q}" for s,e,sl,tp,q,state in rows) or "Пусто"))
+                elif cmd=="Пример сигнала":
+                    send("ПРИМЕР · не рыночные данные\n🚨 PUMP DETECTED: TRBUSDT 🚨\n📈 Рост: +43.07%\n💵 Цена: 20.772 USDT\n💰 Оборот 24ч: 10,338,562 USDT\n⏱ Таймфрейм: 4h\n🏷 Название: TRB\n🏦 Капитализация: $59,065,990\n📅 Возраст проекта: 32.7 мес.\n⚡ Техника: 4/4\n🧠 Фундаментал: 3/4\n🕐 "+clock()+"\n📊 BTC 1ч: +0.35%\nНаблюдение · без ордера")
+                elif cmd in ("Настройки","Интервал 60/180"):
+                    if cmd!="Настройки":
+                        with db:
+                            db.execute("insert or replace into prefs values('interval',?)",("180" if extras.pref(db,"interval","60")=="60" else "60",))
+                        due=0
+                    send("Рост ≥40%, оборот ≥10 млн USDT, откат <15%. До 10 монет. Виртуально: 1000 USDT, риск 0,25%. Интервал: "+extras.pref(db,"interval","60")+" с")
                 else:
                     send(("Пауза" if paused else "Наблюдение")+" · "+status)
+            if time.monotonic()>=next_check:
+                next_check=time.monotonic()+15
+                msg=extras.monitor(db,app)
+                if msg:
+                    send(msg)
             if paused:
                 continue
             if it is None and time.monotonic()>=due:
-                it=scan(app)
+                plans.clear()
+                it=scan(app,plans)
                 cards={}
             if it is not None:
                 item=next(it,None)
                 if item is None:
                     it=None
-                    due=time.monotonic()+60
+                    due=time.monotonic()+int(extras.pref(db,"interval","60"))
                     status="Скан "+clock()+f", кандидатов: {len(cards)}"
                     print(status,flush=True)
                     continue
                 s,c,r=item
                 cards[s]=(c,r)
                 if not c.startswith("Ошибка") and not db.execute("select 1 from events where s=? and ready>=? and ts>?",(s,int(r),time.time()-86400)).fetchone():
+                    if r:
+                        c+="\n"+("Виртуальная позиция открыта" if extras.paper(db,s,plans.get(s)) else "Виртуальный лимит занят")
                     send(c,s)
                     db.execute("insert into events values(?,?,?,?)",(s,int(r),time.time(),c))
                     db.commit()

@@ -1,0 +1,179 @@
+import os, sys, time, sqlite3
+from decimal import Decimal as D, ROUND_UP
+from pathlib import Path
+import requests
+from dotenv import load_dotenv
+from pybit.unified_trading import HTTP
+
+ROOT = Path(__file__).resolve().parent
+load_dotenv(ROOT / ".env", override=True)
+env = os.getenv
+demo = env("MODE") == "demo"
+market = HTTP(timeout=8)
+
+def tg(method, **data):
+    r = requests.post("https://api.telegram.org/bot"+env("TG_TOKEN","")+"/"+method,
+                      json=data, timeout=8).json()
+    if not r["ok"]:
+        raise ValueError("Telegram")
+    return r["result"]
+
+def notify(msg):
+    print(msg, flush=True)
+    if env("TG_TOKEN"):
+        tg("sendMessage", chat_id=env("TG_CHAT_ID"), text=msg)
+
+def candles(symbol, minutes, now):
+    rows = market.get_kline(category="linear", symbol=symbol, interval=str(minutes),
+                            limit=55)["result"]["list"]
+    step = minutes*60000
+    bars = [(int(t), *map(D, a[:5])) for t,*a in reversed(rows) if int(t)+step<=now]
+    if len(bars)<50 or now-bars[-1][0]>=2*step or any(
+            b[0]-a[0]!=step for a,b in zip(bars,bars[1:])):
+        raise ValueError("candles")
+    return bars
+
+def setup(a,b):
+    # timestamp, open, high, low, close, volume
+    for i in (-1,-2,-3):
+        x = a[i]
+        prev = a[i-20:i]
+        level = min(k[3] for k in prev[-6:])
+        if not (x[4]<level<=x[1] and x[5]>=sum(k[5] for k in prev)*D("0.06")):
+            continue
+        after = [k for k in b if k[0]>=x[0]+900000]
+        if not 2<=len(after)<=7:
+            continue
+        r,c = after[-2:]
+        if any(k[4]>=level for k in after):
+            continue
+        if r[2]>=level and r[4]<r[1] and c[4]<r[3]:
+            return x[0], max(k[2] for k in after)*D("1.003")
+
+def plan(price, high, tick, step, equity):
+    stop = (high/tick).to_integral_value(rounding=ROUND_UP)*tick
+    gap = stop-price
+    if not price*D(".015")<=gap<=price*D(".05"):
+        return
+    qty = min(equity*D(".0025")/(gap+price*D(".003")),D(100)/price)//step*step
+    return qty,stop,(price-2*gap)//tick*tick
+
+def positions():
+    return [p for p in api.get_positions(category="linear",settleCoin="USDT",
+            limit=200)["result"]["list"] if D(p["size"])]
+
+def execute(s,q,sl,tp,tag):
+    kw = dict(category="linear",symbol=s)
+    if positions() or api.get_open_orders(category="linear",settleCoin="USDT")["result"]["list"]:
+        raise RuntimeError("busy")
+    if api.get_account_info()["result"]["marginMode"]!="ISOLATED_MARGIN":
+        raise RuntimeError("isolated")
+    p = api.get_positions(**kw)["result"]["list"]
+    if len(p)!=1 or p[0]["positionIdx"]!=0 or D(p[0]["leverage"])!=3:
+        raise RuntimeError("one-way 3x")
+    api.place_order(**kw,side="Sell",orderType="Market",qty=str(q),positionIdx=0,
+        orderLinkId=tag,stopLoss=str(sl),takeProfit=str(tp),tpslMode="Full",
+        slTriggerBy="MarkPrice",tpTriggerBy="MarkPrice")
+    for _ in range(5):
+        time.sleep(1)
+        ps = positions()
+        if ps:
+            p=ps[0]
+            if p["symbol"]!=s or p["side"]!="Sell":
+                raise RuntimeError("unexpected")
+            if D(p.get("stopLoss") or 0)==sl and D(p.get("takeProfit") or 0)==tp:
+                notify(f"DEMO SHORT {s} объём {p['size']} вход {p['avgPrice']} SL {sl} TP {tp}")
+                return
+            api.place_order(**kw,side="Buy",orderType="Market",qty=p["size"],reduceOnly=True)
+            raise RuntimeError("protection")
+    raise RuntimeError("unknown fill")
+
+def scan(db):
+    now=int(market.get_server_time()["time"])
+    if demo and positions():
+        return
+    rows=market.get_tickers(category="linear")["result"]["list"]
+    pool=[t for t in rows if t["symbol"].endswith("USDT") and
+          D(t["price24hPcnt"])>=D(".40") and D(t["turnover24h"])>=10000000
+          and D(t["lastPrice"])>D(".85")*D(t["highPrice24h"])]
+    for t in sorted(pool,key=lambda x:D(x["turnover24h"]),reverse=True)[:10]:
+        s=t["symbol"]
+        if db.execute("select 1 from signals where s=? and ts>?",(s,now-86400000)).fetchone():
+            continue
+        result=setup(candles(s,15,now),candles(s,5,now))
+        if not result:
+            continue
+        stamp,high=result
+        kw=dict(category="linear",symbol=s)
+        m=market.get_instruments_info(**kw)["result"]["list"][0]
+        if m["status"]!="Trading" or m["contractType"]!="LinearPerpetual":
+            continue
+        equity=D(1000)
+        if demo:
+            coins=api.get_wallet_balance(accountType="UNIFIED",coin="USDT")["result"]["list"][0]["coin"]
+            equity=D(coins[0]["equity"])
+        t=market.get_tickers(**kw)["result"]["list"][0]
+        price=D(t["bid1Price"])
+        if price<=0 or not 0<=D(t["ask1Price"])-price<=price*D(".0015"):
+            continue
+        lot=m["lotSizeFilter"]
+        z=plan(price,high,D(m["priceFilter"]["tickSize"]),D(lot["qtyStep"]),equity)
+        if not z:
+            continue
+        q,sl,tp=z
+        if not D(lot["minOrderQty"])<=q<=D(lot["maxMktOrderQty"]) or q*price<D(lot["minNotionalValue"]):
+            continue
+        tag="ob"+str(stamp)+s[:18]
+        if demo and db.execute("select 1 from signals where ts>=?",(now-now%86400000,)).fetchone():
+            return
+        db.execute("insert into signals values(?,?,?)",(tag,s,now))
+        db.commit()
+        notify(f"Кандидат {s} bid {price} SL {sl} TP {tp} объём {q}")
+        if demo:
+            execute(s,q,sl,tp,tag)
+            return
+
+def main():
+    global api
+    if "--chat" in sys.argv:
+        print([u["message"]["chat"]["id"] for u in tg("getUpdates") if
+               u.get("message",{}).get("chat",{}).get("type")=="private"])
+        return
+    if "--test" in sys.argv:
+        tg("sendMessage",chat_id=env("TG_CHAT_ID"),text="ОБВАЛ: связь установлена")
+        print("OK")
+        return
+    if env("MODE","watch") not in ("watch","demo"):
+        raise ValueError("mode")
+    if demo:
+        if not all(env(k) for k in ("TG_TOKEN","TG_CHAT_ID","BYBIT_KEY","BYBIT_SECRET")):
+            raise ValueError("config")
+        api=HTTP(demo=True,testnet=False,api_key=env("BYBIT_KEY"),api_secret=env("BYBIT_SECRET"),
+                 force_retry=False,max_retries=1)
+        if api.endpoint!="https://api-demo.bybit.com":
+            raise RuntimeError("endpoint")
+        if positions() or api.get_account_info()["result"]["marginMode"]!="ISOLATED_MARGIN":
+            raise RuntimeError("account")
+    db=sqlite3.connect(ROOT/("demo.db" if demo else "watch.db"))
+    db.execute("create table if not exists signals(tag text primary key,s text,ts integer)")
+    notify("ОБВАЛ: "+("DEMO" if demo else "наблюдение"))
+    while True:
+        scan(db)
+        if "--once" in sys.argv:
+            print("Сканирование завершено")
+            return
+        time.sleep(60)
+
+if __name__=="__main__":
+    try:
+        main()
+    except Exception as e:
+        msg="Остановка: "+type(e).__name__+". Проверьте настройки, доступ к API, позиции и ордера."
+        if isinstance(e,RuntimeError) and str(e) in ("account","one-way 3x","busy","protection","unknown fill","isolated"):
+            msg+=" "+str(e)
+        print(msg)
+        try:
+            notify(msg)
+        except Exception:
+            pass
+        sys.exit(1)

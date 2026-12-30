@@ -2,6 +2,7 @@ import os, sys, time, sqlite3
 from decimal import Decimal as D, ROUND_UP
 from pathlib import Path
 import requests
+import research
 from dotenv import load_dotenv
 from pybit.unified_trading import HTTP
 
@@ -73,6 +74,8 @@ def positions():
             limit=200)["result"]["list"] if D(p["size"])]
 
 def execute(s,q,sl,tp,tag):
+    if api.endpoint!="https://api-demo.bybit.com":
+        raise RuntimeError("blocked")
     kw = dict(category="linear",symbol=s)
     if positions() or api.get_open_orders(category="linear",settleCoin="USDT")["result"]["list"]:
         raise RuntimeError("busy")
@@ -81,7 +84,7 @@ def execute(s,q,sl,tp,tag):
     p = api.get_positions(**kw)["result"]["list"]
     if len(p)!=1 or p[0]["positionIdx"]!=0 or D(p[0]["leverage"])!=3:
         raise RuntimeError("one-way 3x")
-    api.place_order(**kw,side="Sell",orderType="Market",qty=str(q),positionIdx=0,
+    order=api.place_order(**kw,side="Sell",orderType="Market",qty=str(q),positionIdx=0,
         orderLinkId=tag,stopLoss=str(sl),takeProfit=str(tp),tpslMode="Full",
         slTriggerBy="MarkPrice",tpTriggerBy="MarkPrice")
     for _ in range(5):
@@ -91,9 +94,13 @@ def execute(s,q,sl,tp,tag):
             p=ps[0]
             if p["symbol"]!=s or p["side"]!="Sell":
                 raise RuntimeError("unexpected")
+            history=api.get_order_history(**kw,orderId=order["result"]["orderId"])["result"]["list"]
+            if not history:
+                continue
+            if history[0]["orderLinkId"]!=tag or D(history[0]["cumExecQty"])!=D(p["size"]):
+                raise RuntimeError("unexpected")
             if D(p.get("stopLoss") or 0)==sl and D(p.get("takeProfit") or 0)==tp:
-                notify(f"DEMO SHORT {s} объём {p['size']} вход {p['avgPrice']} SL {sl} TP {tp}")
-                return
+                return p
             api.place_order(**kw,side="Buy",orderType="Market",qty=p["size"],reduceOnly=True)
             raise RuntimeError("protection")
     raise RuntimeError("unknown fill")
@@ -191,6 +198,14 @@ def main():
             raise SystemExit("Для панели установите MODE=watch")
         import panel
         return panel.run(sys.modules[__name__])
+    if args==["--auto"]:
+        if not demo or env("AUTO_DEMO")!="YES":
+            raise SystemExit("Нужны MODE=demo и AUTO_DEMO=YES")
+        api=demo_client()
+        if api.get_account_info()["result"]["marginMode"]!="ISOLATED_MARGIN":
+            raise SystemExit("Нужен отдельный изолированный Demo")
+        import panel
+        return panel.run(sys.modules[__name__],True)
     if args and args not in ([x] for x in ("--account","--telegram","--diag","--chat","--test","--once")):
         raise SystemExit("Укажите один параметр: --account --telegram --diag --chat --test --once")
     if args==["--account"]:
@@ -227,11 +242,7 @@ def main():
     if env("MODE","watch") not in ("watch","demo"):
         raise ValueError("mode")
     if demo:
-        if not all(env(k) for k in ("TG_TOKEN","TG_CHAT_ID","BYBIT_KEY","BYBIT_SECRET")):
-            raise ValueError("config")
-        api=demo_client()
-        if positions() or api.get_account_info()["result"]["marginMode"]!="ISOLATED_MARGIN":
-            raise RuntimeError("account")
+        raise SystemExit("Торговля только через --auto")
     db=sqlite3.connect(ROOT/("demo.db" if demo else "watch.db"))
     db.execute("create table if not exists signals(tag text primary key,s text,ts integer)")
     notify("ОБВАЛ: "+("DEMO" if demo else "наблюдение"))

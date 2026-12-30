@@ -1,6 +1,7 @@
 """Read-only scanner. No order methods."""
 import sqlite3
 import extras
+import research
 import time
 from datetime import datetime,timezone,timedelta
 from statistics import mean
@@ -39,6 +40,13 @@ def context(t,oi,btc):
     if not 0<=float(t["ask1Price"])/float(t["bid1Price"])-1<=.0015: reasons.append("спред")
     return reasons
 
+def momentum(a):
+    old=max(range(30,40),key=lambda i:a[i][2])
+    new=max(range(40,len(a)),key=lambda i:a[i][2])
+    higher=a[new][2]>a[old][2]
+    return (higher and indicators(a[:new+1])[0]<indicators(a[:old+1])[0],
+            higher and a[new][5]<a[old][5]*3/4)
+
 def analyze(app,t,now,btc,plans=None):
     s=t["symbol"]
     kw=dict(category="linear",symbol=s)
@@ -58,6 +66,9 @@ def analyze(app,t,now,btc,plans=None):
         raise ValueError("stale OI")
     change=100*(float(oi[1]["openInterest"])/float(oi[0]["openInterest"])-1)
     reasons=context(t,change,btc)
+    divergence,fading=momentum(a)
+    if b[-1][4]>=b[-1][1]*103/100 and b[-1][5]>3*mean(row[5] for row in b[-21:-1]):
+        reasons.append("ускорение 5m")
     hits=score+2
     ready=bool(signal and hits==4 and not reasons)
     age=(now-int(meta["launchTime"]))/86400000
@@ -72,6 +83,7 @@ def analyze(app,t,now,btc,plans=None):
             else:
                 ready=False
                 reasons.append("риск или лот")
+    extra+=f"\nДивергенция MFI: {'да' if divergence else 'нет'} · спад объёма: {'да' if fading else 'нет'}"
     card=(f"🚨 PUMP DETECTED: {s} 🚨\n\n📈 Рост: {float(t['price24hPcnt']):+.2%}\n💵 Цена: {t['lastPrice']} USDT"
           f"\n💰 Оборот 24ч: {float(t['turnover24h']):,.0f} USDT\n⏱ Таймфрейм: {h}h\n🏷 Название: {meta['baseCoin']}"
           f"\nКонтракт на Bybit: {age:.0f} дней\n{extra}\n\n⚡ Техника: {hits}/4 (рост, оборот, MFI, StochRSI)"
@@ -82,24 +94,31 @@ def analyze(app,t,now,btc,plans=None):
           f"\n🕐 {clock()}\n"+("SHORT подтверждён" if ready else "Наблюдение")+" · без ордера")
     return card,ready
 
-def scan(app,plans):
+def scan(app,plans,db):
     now=int(app.market.get_server_time()["time"])
     b=app.candles("BTCUSDT",5,now)
     btc=float(b[-1][4]/b[-13][4]-1)*100
+    bm,bk=indicators(b)
     pool=[]
-    for t in app.market.get_tickers(category="linear")["result"]["list"]:
+    rows=app.market.get_tickers(category="linear")["result"]["list"]
+    for t in rows:
         if (t["symbol"].endswith("USDT") and float(t["price24hPcnt"] or 0)>=.4
             and float(t["turnover24h"] or 0)>=1e7 and float(t["lastPrice"])>.85*float(t["highPrice24h"])):
             pool.append(t)
     for t in sorted(pool,key=lambda x:float(x["turnover24h"]),reverse=True)[:10]:
         try:
             card,ready=analyze(app,t,now,btc,plans)
+            if card:
+                card+=f"\nBTC 5m: MFI {bm:.1f}, StochRSI {bk:.1f}"
+            if ready and time.time()-now/1000>90:
+                ready=False
+                card=card.replace("SHORT подтверждён","Данные устарели")
         except Exception as e:
             card,ready="Ошибка данных: "+type(e).__name__,False
         if card:
             yield t["symbol"],card,ready
 
-def run(app):
+def run(app,auto=False):
     owner=int(app.env("TG_CHAT_ID") or 0)
     if owner<=0 or not app.env("TG_TOKEN"):
         raise SystemExit("Нужны TG_TOKEN и личный TG_CHAT_ID")
@@ -114,13 +133,14 @@ def run(app):
         if link:
             markup={"inline_keyboard":[[{"text":"Открыть Bybit","url":"https://www.bybit.com/trade/usdt/"+link}]]}
         app.tg("sendMessage",chat_id=owner,text=text,reply_markup=markup)
+    keys.append(["Статистика","За сутки"])
     offset=0
     paused=db.execute("pragma user_version").fetchone()[0]==1
     due=0
     it=None
     cards={}
     status="первый скан ещё не завершён"
-    send("ОБВАЛ 0.8.0 · Только наблюдение. "+("Пауза" if paused else "Сканер включён"))
+    send("ОБВАЛ 1.0 · "+("АВТО DEMO. " if auto else "Наблюдение. ")+("Пауза" if paused else "Сканер включён"))
     while True:
         try:
             for u in app.tg("getUpdates",offset=offset,timeout=0 if it else 3,allowed_updates=["message"]):
@@ -133,7 +153,11 @@ def run(app):
                     db.execute("pragma user_version="+str(int(paused)))
                     it=None
                     due=0
-                if cmd=="Кандидаты":
+                if cmd=="За сутки":
+                    send(research.daily(db))
+                elif cmd=="Статистика":
+                    send(research.stats(db))
+                elif cmd=="Кандидаты":
                     send("\n".join(s+" · "+("SHORT" if r else c.splitlines()[0] if c.startswith("Ошибка") else "наблюдение") for s,(c,r) in cards.items()) or "Нет кандидатов")
                 elif cmd=="Сигналы":
                     rows=db.execute("select card from events order by ts desc limit 3").fetchall()
@@ -159,6 +183,15 @@ def run(app):
                     send(("Пауза" if paused else "Наблюдение")+" · "+status)
             if time.monotonic()>=next_check:
                 next_check=time.monotonic()+15
+                day=str(int(time.time()//86400))
+                last=extras.pref(db,"report","")
+                if last!=day:
+                    if last:
+                        send(research.daily(db))
+                    with db:
+                        db.execute("insert or replace into prefs values('report',?)",(day,))
+                if auto:
+                    research.reconcile(db,app)
                 msg=extras.monitor(db,app)
                 if msg:
                     send(msg)
@@ -166,7 +199,7 @@ def run(app):
                 continue
             if it is None and time.monotonic()>=due:
                 plans.clear()
-                it=scan(app,plans)
+                it=scan(app,plans,db)
                 cards={}
             if it is not None:
                 item=next(it,None)
@@ -179,11 +212,15 @@ def run(app):
                 s,c,r=item
                 cards[s]=(c,r)
                 if not c.startswith("Ошибка") and not db.execute("select 1 from events where s=? and ready>=? and ts>?",(s,int(r),time.time()-86400)).fetchone():
-                    if r:
+                    with db:
+                        db.execute("insert into events values(?,?,?,?)",(s,int(r),time.time(),c))
+                    if r and auto:
+                        c=c.replace(" · без ордера","")+"\n"+research.enter(db,app,s,plans.get(s))
+                    elif r:
                         c+="\n"+("Виртуальная позиция открыта" if extras.paper(db,s,plans.get(s)) else "Виртуальный лимит занят")
+                    with db:
+                        db.execute("update events set card=? where rowid=(select max(rowid) from events where s=?)",(c,s))
                     send(c,s)
-                    db.execute("insert into events values(?,?,?,?)",(s,int(r),time.time(),c))
-                    db.commit()
         except Exception as e:
             status="Ошибка "+type(e).__name__
             print(status,flush=True)

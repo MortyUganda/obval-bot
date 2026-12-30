@@ -45,8 +45,10 @@ def fundamental(base):
     return out
 
 def init(db):
+    import research
     db.execute("create table if not exists prefs(k text primary key,v text)")
     db.execute("create table if not exists paper(s text,entry real,sl real,tp real,q real,state text,opened real)")
+    research.init(db)
 
 def pref(db,key,default):
     row=db.execute("select v from prefs where k=?",(key,)).fetchone()
@@ -56,7 +58,7 @@ def paper(db,s,z):
     if not z or db.execute("select 1 from paper where state='OPEN' or opened>?",(time.time()-86400,)).fetchone():
         return False
     with db:
-        db.execute("insert into paper values(?,?,?,?,?,'OPEN',?)",(s,*map(float,z),time.time()))
+            db.execute("insert into paper(s,entry,sl,tp,q,state,opened) values(?,?,?,?,?,'OPEN',?)",(s,*map(float,z),time.time()))
     return True
 
 def monitor(db,app):
@@ -67,7 +69,7 @@ def monitor(db,app):
         state="SL" if p>=sl else "TP" if 0<p<=tp else None
         if state:
             with db:
-                db.execute("update paper set state=? where rowid=?",(state,i))
+                db.execute("update paper set state=?,pnl=(entry-?-entry*0.003)*q,closed_at=? where rowid=?",(state,p,time.time(),i))
             return f"Виртуальный SHORT {s}: {state}, наблюдаемая цена {p}. Без ордера."
 
 def risk(app,t,meta,signal):

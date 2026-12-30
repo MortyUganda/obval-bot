@@ -143,12 +143,68 @@ def scan(db):
             execute(s,q,sl,tp,tag)
             return
 
+def retry_read(fn, **kw):
+    for n in range(3):
+        try:
+            return fn(**kw)
+        except (requests.Timeout, requests.ConnectionError):
+            if n==2:
+                raise
+            time.sleep(2**n)
+
+def demo_client():
+    if not env("BYBIT_KEY") or not env("BYBIT_SECRET"):
+        raise SystemExit("Заполните BYBIT_KEY и BYBIT_SECRET в .env")
+    client=HTTP(demo=True,testnet=False,api_key=env("BYBIT_KEY"),api_secret=env("BYBIT_SECRET"),
+                force_retry=False,max_retries=1,timeout=20)
+    if client.endpoint!="https://api-demo.bybit.com":
+        raise SystemExit("Адрес не соответствует Demo")
+    return client
+
+def account(client):
+    info=retry_read(client.get_account_info)["result"]
+    print("Bybit DEMO: авторизация успешна. Маржа:",info["marginMode"])
+    wallet=retry_read(client.get_wallet_balance,accountType="UNIFIED",coin="USDT")["result"]["list"][0]
+    coin=next((c for c in wallet["coin"] if c["coin"]=="USDT"),{})
+    print("USDT баланс:",coin.get("walletBalance") or "нет данных",
+          "equity:",coin.get("equity") or "нет данных")
+    print("Доступно по счёту (USD):",wallet.get("totalAvailableBalance") or "не предоставлено")
+    cursor=""
+    count=0
+    while True:
+        page=retry_read(client.get_positions,category="linear",settleCoin="USDT",
+                        limit=200,cursor=cursor)["result"]
+        for p in page["list"]:
+            if D(p["size"]):
+                count+=1
+                print(p["symbol"],p["side"],p["size"])
+        cursor=page.get("nextPageCursor")
+        if not cursor:
+            break
+    print("Открытых USDT-позиций:",count)
+
 def main():
     global api
+    args=sys.argv[1:]
+    if args and args not in ([x] for x in ("--account","--telegram","--diag","--chat","--test","--once")):
+        raise SystemExit("Укажите один параметр: --account --telegram --diag --chat --test --once")
+    if args==["--account"]:
+        try:
+            account(demo_client())
+        except Exception as e:
+            code=getattr(e,"status_code",None)
+            hint={10002:"синхронизируйте часы Windows",10003:"проверьте ключ Demo",
+                  10004:"проверьте секрет и подпись",10005:"проверьте права чтения",
+                  10010:"проверьте разрешённые IP"}
+            raise SystemExit(f"Bybit Demo: {type(e).__name__} {code or ''} {hint.get(code,'')}") from None
+        return
+    if args==["--telegram"]:
+        print("Telegram: @"+tg("getMe")["username"])
+        return
     if "--diag" in sys.argv:
         for host,path in [("api.telegram.org","/"),("api.bybit.com","/v5/market/time"),("api-demo.bybit.com","/v5/market/time")]:
             try:
-                res=requests.get("https://"+host+path,timeout=8,allow_redirects=False)
+                res=retry_read(requests.get,url="https://"+host+path,timeout=15,allow_redirects=False)
                 print(host,"HTTP",res.status_code)
             except requests.RequestException as e:
                 print(host,type(e).__name__)
@@ -168,10 +224,7 @@ def main():
     if demo:
         if not all(env(k) for k in ("TG_TOKEN","TG_CHAT_ID","BYBIT_KEY","BYBIT_SECRET")):
             raise ValueError("config")
-        api=HTTP(demo=True,testnet=False,api_key=env("BYBIT_KEY"),api_secret=env("BYBIT_SECRET"),
-                 force_retry=False,max_retries=1)
-        if api.endpoint!="https://api-demo.bybit.com":
-            raise RuntimeError("endpoint")
+        api=demo_client()
         if positions() or api.get_account_info()["result"]["marginMode"]!="ISOLATED_MARGIN":
             raise RuntimeError("account")
     db=sqlite3.connect(ROOT/("demo.db" if demo else "watch.db"))

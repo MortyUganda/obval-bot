@@ -186,6 +186,11 @@ def account(client):
 def main():
     global api
     args=sys.argv[1:]
+    if args==["--panel"]:
+        if env("MODE","watch")!="watch":
+            raise SystemExit("Для панели установите MODE=watch")
+        import panel
+        return panel.run(sys.modules[__name__])
     if args and args not in ([x] for x in ("--account","--telegram","--diag","--chat","--test","--once")):
         raise SystemExit("Укажите один параметр: --account --telegram --diag --chat --test --once")
     if args==["--account"]:

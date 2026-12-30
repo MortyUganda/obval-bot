@@ -1,0 +1,154 @@
+"""Read-only scanner. No order methods."""
+import sqlite3
+import time
+from datetime import datetime,timezone,timedelta
+from statistics import mean
+
+def clock():
+    return datetime.now(timezone(timedelta(hours=3))).strftime("%d.%m %H:%M:%S МСК")
+
+def indicators(b):
+    p=[float(k[4]) for k in b]
+    typical=[float(sum(k[2:5]))/3 for k in b]
+    flows=[(v-typical[i-1],v*float(b[i][5])) for i,v in enumerate(typical) if i]
+    def ratio(up,down):
+        return 100*up/(up+down) if up+down else 50
+    mfi=ratio(sum(v for d,v in flows[-14:] if d>0),sum(v for d,v in flows[-14:] if d<0))
+    diff=[y-x for x,y in zip(p,p[1:])]
+    up=mean(max(d,0) for d in diff[:14])
+    down=mean(max(-d,0) for d in diff[:14])
+    r=[ratio(up,down)]
+    for d in diff[14:]:
+        up=(13*up+max(d,0))/14
+        down=(13*down+max(-d,0))/14
+        r.append(ratio(up,down))
+    def stoch(w):
+        return 100*(w[-1]-min(w))/(max(w)-min(w)) if max(w)>min(w) else 50
+    return mfi,mean(stoch(r[i-14:i]) for i in range(len(r)-2,len(r)+1))
+
+def allowed(u,owner):
+    m=u.get("message",{})
+    return owner>0 and m.get("chat",{}).get("type")=="private" and m["chat"].get("id")==owner and m.get("from",{}).get("id")==owner
+
+def context(t,oi,btc):
+    reasons=[]
+    if btc>=2: reasons.append("BTC растёт")
+    if float(t["fundingRate"])<=-.003: reasons.append("отрицательный funding")
+    if oi>=8: reasons.append("рост OI")
+    if not 0<=float(t["ask1Price"])/float(t["bid1Price"])-1<=.0015: reasons.append("спред")
+    return reasons
+
+def analyze(app,t,now,btc):
+    s=t["symbol"]
+    kw=dict(category="linear",symbol=s)
+    meta=app.market.get_instruments_info(**kw)["result"]["list"][0]
+    if meta["contractType"]!="LinearPerpetual" or meta["status"]!="Trading":
+        return "",False
+    scores=[]
+    for h in (4,1):
+        m,k=indicators(app.candles(s,h*60,now))
+        scores.append((int(m>70)+int(k>50),h,m,k))
+    score,h,m,k=max(scores)
+    a,b=app.candles(s,15,now),app.candles(s,5,now)
+    signal=app.setup(a,b)
+    level=min(row[3] for row in a[-21:-1])
+    oi=sorted(app.market.get_open_interest(**kw,intervalTime="15min",limit=2)["result"]["list"],key=lambda x:int(x["timestamp"]))
+    if len(oi)!=2 or int(oi[1]["timestamp"])-int(oi[0]["timestamp"])!=900000 or abs(now-int(oi[1]["timestamp"]))>1200000:
+        raise ValueError("stale OI")
+    change=100*(float(oi[1]["openInterest"])/float(oi[0]["openInterest"])-1)
+    reasons=context(t,change,btc)
+    hits=score+2
+    ready=bool(signal and hits==4 and not reasons)
+    age=(now-int(meta["launchTime"]))/86400000
+    card=(f"PUMP DETECTED: {s}\n\nРост: {float(t['price24hPcnt']):+.2%}\nЦена: {t['lastPrice']} USDT"
+          f"\nОборот 24ч: {float(t['turnover24h']):,.0f} USDT\nТаймфрейм: {h}h · {meta['baseCoin']}"
+          f"\nКонтракт на Bybit: {age:.0f} дней\n\nТехника: {hits}/4 (рост, оборот, MFI, StochRSI)"
+          f"\nMFI {m:.1f} · StochRSI {k:.1f}\nСопротивление: {max(row[2] for row in a[-21:-1])} (20 × 15m)"
+          f"\nПоддержка: {level}\nПробой и ретест: {'да' if signal else 'нет'}"
+          f"\nOI 15м: {change:+.2f}% · Funding: {float(t['fundingRate']):+.4%}"
+          f"\nBTC 1ч: {btc:+.2f}%\nФильтры: {', '.join(reasons) or 'нет блокировок'}"
+          f"\n{clock()}\n"+("SHORT подтверждён" if ready else "Наблюдение")+" · без ордера")
+    return card,ready
+
+def scan(app):
+    now=int(app.market.get_server_time()["time"])
+    b=app.candles("BTCUSDT",5,now)
+    btc=float(b[-1][4]/b[-13][4]-1)*100
+    pool=[]
+    for t in app.market.get_tickers(category="linear")["result"]["list"]:
+        if (t["symbol"].endswith("USDT") and float(t["price24hPcnt"] or 0)>=.4
+            and float(t["turnover24h"] or 0)>=1e7 and float(t["lastPrice"])>.85*float(t["highPrice24h"])):
+            pool.append(t)
+    for t in sorted(pool,key=lambda x:float(x["turnover24h"]),reverse=True)[:10]:
+        try:
+            card,ready=analyze(app,t,now,btc)
+        except Exception as e:
+            card,ready="Ошибка данных: "+type(e).__name__,False
+        if card:
+            yield t["symbol"],card,ready
+
+def run(app):
+    owner=int(app.env("TG_CHAT_ID") or 0)
+    if owner<=0 or not app.env("TG_TOKEN"):
+        raise SystemExit("Нужны TG_TOKEN и личный TG_CHAT_ID")
+    db=sqlite3.connect(app.ROOT/"panel.db")
+    db.execute("create table if not exists events(s text,ready integer,ts real,card text)")
+    keys=[["Статус","Кандидаты"],["Сигналы","Настройки"],["Пауза","Продолжить"]]
+    def send(text,link=None):
+        markup={"keyboard":keys,"resize_keyboard":True}
+        if link:
+            markup={"inline_keyboard":[[{"text":"Открыть Bybit","url":"https://www.bybit.com/trade/usdt/"+link}]]}
+        app.tg("sendMessage",chat_id=owner,text=text,reply_markup=markup)
+    offset=0
+    paused=db.execute("pragma user_version").fetchone()[0]==1
+    due=0
+    it=None
+    cards={}
+    status="первый скан ещё не завершён"
+    send("ОБВАЛ 0.5.0 · Только наблюдение. "+("Пауза" if paused else "Сканер включён"))
+    while True:
+        try:
+            for u in app.tg("getUpdates",offset=offset,timeout=0 if it else 3,allowed_updates=["message"]):
+                offset=u["update_id"]+1
+                if not allowed(u,owner):
+                    continue
+                cmd=u["message"].get("text","")
+                if cmd in ("Пауза","Продолжить"):
+                    paused=cmd=="Пауза"
+                    db.execute("pragma user_version="+str(int(paused)))
+                    it=None
+                    due=0
+                if cmd=="Кандидаты":
+                    send("\n".join(s+" · "+("SHORT" if r else c.splitlines()[0] if c.startswith("Ошибка") else "наблюдение") for s,(c,r) in cards.items()) or "Нет кандидатов")
+                elif cmd=="Сигналы":
+                    rows=db.execute("select card from events order by ts desc limit 3").fetchall()
+                    send("\n\n".join(x[0] for x in rows) or "История пуста")
+                elif cmd=="Настройки":
+                    send("Рост ≥40%, оборот ≥10 млн USDT, откат <15%. До 10 монет. Только наблюдение.")
+                else:
+                    send(("Пауза" if paused else "Наблюдение")+" · "+status)
+            if paused:
+                continue
+            if it is None and time.monotonic()>=due:
+                it=scan(app)
+                cards={}
+            if it is not None:
+                item=next(it,None)
+                if item is None:
+                    it=None
+                    due=time.monotonic()+60
+                    status="Скан "+clock()+f", кандидатов: {len(cards)}"
+                    print(status,flush=True)
+                    continue
+                s,c,r=item
+                cards[s]=(c,r)
+                if not c.startswith("Ошибка") and not db.execute("select 1 from events where s=? and ready>=? and ts>?",(s,int(r),time.time()-86400)).fetchone():
+                    send(c,s)
+                    db.execute("insert into events values(?,?,?,?)",(s,int(r),time.time(),c))
+                    db.commit()
+        except Exception as e:
+            status="Ошибка "+type(e).__name__
+            print(status,flush=True)
+            it=None
+            due=time.monotonic()+30
+            time.sleep(5)

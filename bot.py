@@ -12,16 +12,26 @@ demo = env("MODE") == "demo"
 market = HTTP(timeout=8)
 
 def tg(method, **data):
-    r = requests.post("https://api.telegram.org/bot"+env("TG_TOKEN","")+"/"+method,
-                      json=data, timeout=8).json()
+    if not env("TG_TOKEN"):
+        raise SystemExit("Telegram: заполните TG_TOKEN")
+    try:
+        r = requests.post("https://api.telegram.org/bot"+env("TG_TOKEN","")+"/"+method,
+                          json=data, timeout=(10,15)).json()
+    except (requests.RequestException, ValueError) as e:
+        raise RuntimeError("Telegram: "+type(e).__name__) from None
     if not r["ok"]:
-        raise ValueError("Telegram")
+        raise RuntimeError("Telegram: код "+str(r.get("error_code")))
     return r["result"]
 
 def notify(msg):
     print(msg, flush=True)
     if env("TG_TOKEN"):
-        tg("sendMessage", chat_id=env("TG_CHAT_ID"), text=msg)
+        try:
+            tg("sendMessage", chat_id=env("TG_CHAT_ID"), text=msg)
+        except RuntimeError as e:
+            if demo:
+                raise
+            print(str(e), "Наблюдение продолжается без уведомления.")
 
 def candles(symbol, minutes, now):
     rows = market.get_kline(category="linear", symbol=symbol, interval=str(minutes),
@@ -135,11 +145,21 @@ def scan(db):
 
 def main():
     global api
+    if "--diag" in sys.argv:
+        for host,path in [("api.telegram.org","/"),("api.bybit.com","/v5/market/time"),("api-demo.bybit.com","/v5/market/time")]:
+            try:
+                res=requests.get("https://"+host+path,timeout=8,allow_redirects=False)
+                print(host,"HTTP",res.status_code)
+            except requests.RequestException as e:
+                print(host,type(e).__name__)
+        return
     if "--chat" in sys.argv:
         print([u["message"]["chat"]["id"] for u in tg("getUpdates") if
                u.get("message",{}).get("chat",{}).get("type")=="private"])
         return
     if "--test" in sys.argv:
+        if not env("TG_CHAT_ID"):
+            raise SystemExit("Сначала получите TG_CHAT_ID через --chat")
         tg("sendMessage",chat_id=env("TG_CHAT_ID"),text="ОБВАЛ: связь установлена")
         print("OK")
         return
@@ -171,9 +191,13 @@ if __name__=="__main__":
         msg="Остановка: "+type(e).__name__+". Проверьте настройки, доступ к API, позиции и ордера."
         if isinstance(e,RuntimeError) and str(e) in ("account","one-way 3x","busy","protection","unknown fill","isolated"):
             msg+=" "+str(e)
-        print(msg)
-        try:
-            notify(msg)
-        except Exception:
-            pass
+        if isinstance(e,RuntimeError) and str(e).startswith("Telegram:"):
+            print(str(e))
+        else:
+            print(msg)
+            if demo and "--chat" not in sys.argv and "--test" not in sys.argv:
+                try:
+                    tg("sendMessage",chat_id=env("TG_CHAT_ID"),text=msg)
+                except Exception:
+                    pass
         sys.exit(1)

@@ -1,4 +1,6 @@
-# ОБВАЛ • демо-прототип
+# ОБВАЛ • демо-прототип 0.1.1
+
+Диагностика без ключей и ордеров: `python bot.py --diag`. Проверяет доступность Telegram, Bybit и Bybit Demo по HTTP, но не авторизацию. В watch сбой связи с Telegram не останавливает сканирование.
 
 Откройте папку obval в VS Code. Windows PowerShell, Python 3.11 или 3.12:
 

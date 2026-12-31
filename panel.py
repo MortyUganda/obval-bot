@@ -2,6 +2,7 @@
 import sqlite3
 import extras
 import research
+import ui
 import time
 from datetime import datetime,timezone,timedelta
 from statistics import mean
@@ -89,6 +90,14 @@ def analyze(app,t,now,btc,plans=None):
             else:
                 ready=False
                 reasons.append("риск или лот")
+    if (plans is not None and not ready and not signal and hits==4 and not reasons
+            and app.env("ENTRY_MODE")=="early"):
+        z,_=research.build_plan(app,s,app.D(app.env("EARLY_SL") or "3")/100,app.D(100))
+        if z:
+            plans[s]=z
+            ready=True
+            extra+="\n⚠️ Ранний вход без пробоя и ретеста"
+            extra+=f"\n🎯 Расчёт: вход {z[0]} · SL {z[1]} · TP {z[2]} · кол-во {z[3]}"
     extra+=f"\nДивергенция MFI: {'да' if divergence else 'нет'} · спад объёма: {'да' if fading else 'нет'}"
     card=(f"🚨 PUMP DETECTED: {s} 🚨\n\n📈 Рост: {float(t['price24hPcnt']):+.2%}\n💵 Цена: {t['lastPrice']} USDT"
           f"\n💰 Оборот 24ч: {float(t['turnover24h']):,.0f} USDT\n⏱ Таймфрейм: {h}h\n🏷 Название: {meta['baseCoin']}"
@@ -136,18 +145,33 @@ def run(app,auto=False):
     manual={}
     plans={}
     next_check=0
-    keys=[["Статус","Кандидаты"],["Баланс","Позиции"],["Сигналы","Журнал"],["Настройки","Интервал 60/180"],["Пример сигнала"],["Пауза","Продолжить"]]
-    def send(text,link=None,confirm=None):
+    keys=[["📊 Сводка","📈 Позиции"],["🧾 Сделки","🏆 Статистика"],["🔎 Кандидаты","📡 Сигналы"],
+          ["⚙️ Настройки","⏱ Интервал 60/180"],["📒 Журнал","🗓 За сутки"],["⏸ Пауза","▶️ Продолжить"]]
+    def send(text,link=None,confirm=None,html=False,rows=None):
         markup={"keyboard":keys,"resize_keyboard":True}
         if link:
-            rows=[[{"text":"Открыть Bybit","url":"https://www.bybit.com/trade/usdt/"+link}]]
+            btn=[[{"text":"Открыть Bybit","url":"https://www.bybit.com/trade/usdt/"+link}]]
             if auto:
-                rows.append([{"text":f"🔻 SHORT SL {p}%","callback_data":f"p|{link}|{p}"} for p in (2,3,5)])
-            markup={"inline_keyboard":rows}
+                lev=app.env("LEVERAGE") or "3"
+                if app.env("SL_ROE"):
+                    btn.append([{"text":f"🔻 {app.label} SHORT {lev}x","callback_data":f"p|{link}|3"}])
+                else:
+                    btn.append([{"text":f"🔻 SHORT SL {p}%","callback_data":f"p|{link}|{p}"} for p in (2,3,5)])
+            markup={"inline_keyboard":btn}
         elif confirm:
             markup={"inline_keyboard":[[{"text":"✅ Подтвердить","callback_data":"y|"+confirm},
                                          {"text":"❌ Отмена","callback_data":"n|"+confirm}]]}
-        app.tg("sendMessage",chat_id=owner,text=text,reply_markup=markup)
+        elif rows:
+            markup={"inline_keyboard":rows}
+        data=dict(chat_id=owner,text=text,reply_markup=markup)
+        if html:
+            data.update(parse_mode="HTML",disable_web_page_preview=True)
+        app.tg("sendMessage",**data)
+    def private(fn,*args):
+        try:
+            return fn(app,app.demo_client(),*args)
+        except (Exception,SystemExit) as e:
+            return "Приватные данные недоступны: "+type(e).__name__+". Проверьте ключи и режим (--auto или --live)."
     def on_button(q):
         if q.get("from",{}).get("id")!=owner or q.get("message",{}).get("chat",{}).get("id")!=owner:
             return
@@ -156,7 +180,7 @@ def run(app,auto=False):
         except Exception:
             pass
         if not auto:
-            return send("Только в режиме --auto")
+            return send("Только в режимах --auto и --live")
         act,_,rest=q.get("data","").partition("|")
         sym,_,pct=rest.partition("|")
         if act=="p":
@@ -171,14 +195,21 @@ def run(app,auto=False):
         elif act=="n":
             manual.clear()
             send("Отменено")
-    keys.append(["Статистика","За сутки"])
+        elif act=="c":
+            send(f"Закрыть {sym} по рынку?",rows=[[{"text":"✅ Да, закрыть","callback_data":"cc|"+sym},
+                                                     {"text":"❌ Нет","callback_data":"n|x"}]])
+        elif act=="cc":
+            try:
+                send(research.close_position(app,sym))
+            except Exception as e:
+                send("Не удалось закрыть: "+type(e).__name__+" "+str(e))
     offset=0
     paused=db.execute("pragma user_version").fetchone()[0]==1
     due=0
     it=None
     cards={}
     status="первый скан ещё не завершён"
-    send("ОБВАЛ 1.0 · "+("АВТО DEMO. " if auto else "Наблюдение. ")+("Пауза" if paused else "Сканер включён"))
+    send(f"ОБВАЛ 1.0 · {ui.mode(app)} · "+("авто-вход включён. " if auto else "наблюдение. ")+("Пауза" if paused else "Сканер включён"))
     while True:
         try:
             for u in app.tg("getUpdates",offset=offset,timeout=0 if it else 3,allowed_updates=["message","callback_query"]):
@@ -189,42 +220,48 @@ def run(app,auto=False):
                 if not allowed(u,owner):
                     continue
                 cmd=u["message"].get("text","")
-                if cmd in ("Пауза","Продолжить"):
-                    paused=cmd=="Пауза"
+                act=ui.action(cmd)
+                if act in ("pause","resume"):
+                    paused=act=="pause"
                     db.execute("pragma user_version="+str(int(paused)))
                     it=None
                     due=0
-                if cmd=="За сутки":
+                if act=="daily":
                     send(research.daily(db))
                 elif cmd.startswith("/short"):
-                    text=research.manual_plan(app,manual,cmd) if auto else "Только в режиме --auto"
+                    text=research.manual_plan(app,manual,cmd) if auto else "Только в режимах --auto и --live"
                     send(text,confirm=manual.get("s") if auto and manual else None)
                 elif cmd=="/yes":
-                    send(research.manual_go(db,app,manual) if auto else "Только в режиме --auto")
-                elif cmd=="Статистика":
-                    send(research.stats(db))
-                elif cmd=="Кандидаты":
-                    send("\n".join(s+" · "+("SHORT" if r else c.splitlines()[0] if c.startswith("Ошибка") else "наблюдение") for s,(c,r) in cards.items()) or "Нет кандидатов")
-                elif cmd=="Сигналы":
+                    send(research.manual_go(db,app,manual) if auto else "Только в режимах --auto и --live")
+                elif act=="summary":
+                    send(private(ui.summary,status,len(cards)),html=True)
+                elif act=="positions":
+                    try:
+                        text,syms=ui.positions(app,app.demo_client())
+                        rows=[[{"text":"✖️ Закрыть "+x,"callback_data":"c|"+x}] for x in syms] if auto else None
+                        send(text,html=True,rows=rows)
+                    except (Exception,SystemExit) as e:
+                        send("Приватные данные недоступны: "+type(e).__name__)
+                elif act=="trades":
+                    send(private(ui.trades),html=True)
+                elif act=="stats":
+                    send(private(ui.stats),html=True)
+                elif act=="candidates":
+                    send("\n".join(("🟢 " if r else "⚠️ " if c.startswith("Ошибка") else "👁 ")+s+" · "+("SHORT" if r else c.splitlines()[0] if c.startswith("Ошибка") else "наблюдение") for s,(c,r) in cards.items()) or "Нет кандидатов")
+                elif act=="signals":
                     rows=db.execute("select card from events order by ts desc limit 3").fetchall()
                     send("\n\n".join(x[0] for x in rows) or "История пуста")
-                elif cmd in ("Баланс","Позиции"):
-                    try:
-                        msg=extras.private(app,cmd)
-                    except (Exception,SystemExit):
-                        msg="DEMO недоступен. Проверьте --account."
-                    send(msg[:4000])
-                elif cmd=="Журнал":
+                elif act=="journal":
                     rows=db.execute("select s,entry,sl,tp,q,state from paper order by rowid desc limit 10").fetchall()
                     send("Виртуальные SHORT\n"+("\n".join(f"{s}: {state} вход {e} SL {sl} TP {tp} объём {q}" for s,e,sl,tp,q,state in rows) or "Пусто"))
-                elif cmd=="Пример сигнала":
+                elif act=="example":
                     send("ПРИМЕР · не рыночные данные\n🚨 PUMP DETECTED: TRBUSDT 🚨\n📈 Рост: +43.07%\n💵 Цена: 20.772 USDT\n💰 Оборот 24ч: 10,338,562 USDT\n⏱ Таймфрейм: 4h\n🏷 Название: TRB\n🏦 Капитализация: $59,065,990\n📅 Возраст проекта: 32.7 мес.\n⚡ Техника: 4/4\n🧠 Фундаментал: 3/4\n🕐 "+clock()+"\n📊 BTC 1ч: +0.35%\nНаблюдение · без ордера")
-                elif cmd in ("Настройки","Интервал 60/180"):
-                    if cmd!="Настройки":
+                elif act in ("settings","interval"):
+                    if act=="interval":
                         with db:
                             db.execute("insert or replace into prefs values('interval',?)",("180" if extras.pref(db,"interval","60")=="60" else "60",))
                         due=0
-                    send("Рост ≥40%, оборот ≥10 млн USDT, откат <15%. До 10 монет. Виртуально: 1000 USDT, риск 0,25%. Интервал: "+extras.pref(db,"interval","60")+" с")
+                    send(ui.settings(app,extras.pref(db,"interval","60"),paused),html=True)
                 else:
                     send(("Пауза" if paused else "Наблюдение")+" · "+status)
             if time.monotonic()>=next_check:
@@ -237,7 +274,8 @@ def run(app,auto=False):
                     with db:
                         db.execute("insert or replace into prefs values('report',?)",(day,))
                 if auto:
-                    research.reconcile(db,app)
+                    for sym,row,tag in research.reconcile(db,app):
+                        send(ui.closed_card(sym,row,tag),html=True)
                 msg=extras.monitor(db,app)
                 if msg:
                     send(msg)

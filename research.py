@@ -1,4 +1,5 @@
 import json,time
+from decimal import ROUND_UP
 
 def init(db):
     db.executescript("""
@@ -39,6 +40,7 @@ def daily(db):
             f"\nDEMO: закрыто {len(pnl)}, PnL {sum(pnl):.2f} USDT")
 
 def reconcile(db,app):
+    done=[]
     for tag,s,ts,state in db.execute("select tag,s,ts,state from orders where state!='CLOSED'").fetchall():
         if app.positions():
             continue
@@ -49,39 +51,82 @@ def reconcile(db,app):
         if len(rows)==1 and app.D(rows[0]["qty"])==app.D(fill["size"]) and app.D(rows[0]["avgEntryPrice"])==app.D(fill["avgPrice"]):
             with db:
                 db.execute("update orders set state='CLOSED',closed=? where tag=?",(json.dumps(rows[0]),tag))
+            done.append((s,rows[0],tag))
+    return done
+
+def build_plan(app,s,pct=None,nom=None):
+    d=app.D
+    kw=dict(category="linear",symbol=s)
+    try:
+        m=app.market.get_instruments_info(**kw)["result"]["list"][0]
+        t=app.market.get_tickers(**kw)["result"]["list"][0]
+    except Exception:
+        return None,"Тикер не найден: "+s
+    if m["status"]!="Trading" or m["contractType"]!="LinearPerpetual":
+        return None,"Контракт не торгуется или не LinearPerpetual"
+    bid,ask=d(t["bid1Price"]),d(t["ask1Price"])
+    if bid<=0 or not 0<=ask/bid-1<=d(".0015"):
+        return None,"Спред слишком большой"
+    w=app.api.get_wallet_balance(accountType="UNIFIED",coin="USDT")["result"]["list"][0]
+    equity=next(d(x["equity"]) for x in w["coin"] if x["coin"]=="USDT")
+    tick,lot=d(m["priceFilter"]["tickSize"]),m["lotSizeFilter"]
+    step=d(lot["qtyStep"])
+    lev=d(app.env("LEVERAGE") or 3)
+    roe_sl,roe_tp,npct=app.env("SL_ROE"),app.env("TP_ROE"),app.env("NOMINAL_PCT")
+    if roe_sl and roe_tp and npct:
+        sl=(bid*(1+d(roe_sl)/100/lev)/tick).to_integral_value(rounding=ROUND_UP)*tick
+        tp=(bid*(1-d(roe_tp)/100/lev))//tick*tick
+        q=min(equity*d(npct)/100/bid,d(lot["maxMktOrderQty"]))//step*step
+    else:
+        sl=(bid*(1+pct)/tick).to_integral_value(rounding=ROUND_UP)*tick
+        gap=sl-bid
+        tp=(bid-2*gap)//tick*tick
+        q=min(min(equity,d(1000))*d(".0025")/(gap+bid*d(".003")),nom/bid)//step*step
+    cap=app.env("MAX_NOMINAL_USDT")
+    if cap:
+        q=min(q,d(cap)/bid)//step*step
+    if tp<=0 or not d(lot["minOrderQty"])<=q<=d(lot["maxMktOrderQty"]) or q*bid<d(lot["minNotionalValue"]):
+        return None,"Объём вне лимитов биржи"
+    return (bid,sl,tp,q),None
 
 def enter(db,app,s,z):
     if not z:
         return "Нет допуска"
-    if app.positions():
-        return "DEMO: счёт занят"
-    t=app.market.get_tickers(category="linear",symbol=s)["result"]["list"][0]
+    g=guard(db,app)
+    if g:
+        return app.label+": "+g
     d=app.D
+    roe=bool(app.env("SL_ROE"))
+    if roe:
+        z,err=build_plan(app,s)
+        if err:
+            return app.label+": "+err
+    if app.positions():
+        return app.label+": счёт занят"
+    t=app.market.get_tickers(category="linear",symbol=s)["result"]["list"][0]
     bid=d(t["bid1Price"])
     if (abs(bid/z[0]-1)>d(".002") or not 0<=d(t["ask1Price"])/bid-1<=d(".0015")
         or d(t["fundingRate"])<=d("-.003") or d(t["price24hPcnt"])<d(".40")):
-        return "DEMO: рынок изменился"
+        return app.label+": рынок изменился"
     w=app.api.get_wallet_balance(accountType="UNIFIED",coin="USDT")["result"]["list"][0]
     equity=next(d(x["equity"]) for x in w["coin"] if x["coin"]=="USDT")
     _,sl,tp,q=z
-    if q*(sl-bid+bid*d(".003"))>min(equity,d(1000))*d(".0025") or q*bid>100:
-        return "DEMO: превышение риска"
+    if not roe and (q*(sl-bid+bid*d(".003"))>min(equity,d(1000))*d(".0025") or q*bid>100):
+        return app.label+": превышение риска"
     now=time.time()
     tag="obv1"+str(int(now*1000))
     with db:
         db.execute("begin immediate")
         if db.execute("select 1 from orders where state!='CLOSED' or ts>?",(now-86400,)).fetchone():
-            return "DEMO: лимит или несверенный ордер"
+            return app.label+": лимит или несверенный ордер"
         db.execute("insert into orders values(?,?,?,'PENDING',?,null,null)",(tag,s,now,json.dumps(list(map(str,z)))))
     try:
         fill=app.execute(s,q,sl,tp,tag)
         with db:
             db.execute("update orders set state='OPEN',fill=? where tag=?",(json.dumps(fill),tag))
-        return "DEMO: вход "+fill["avgPrice"]
+        return app.label+": вход "+fill["avgPrice"]
     except Exception as e:
-        return "DEMO PENDING: проверьте ордера вручную. Повтор заблокирован. "+type(e).__name__
-
-from decimal import ROUND_UP
+        return app.label+" PENDING: проверьте ордера вручную. Повтор заблокирован. "+type(e).__name__+" "+str(e)
 
 def manual_plan(app,box,cmd):
     box.clear()
@@ -95,32 +140,16 @@ def manual_plan(app,box,cmd):
         nom=min(d(a[3]),d(100)) if len(a)>3 else d(100)
     except Exception:
         return "Неверные числа"
-    if not d("0.015")<=pct<=d("0.05") or nom<=0:
+    if (not app.env("SL_ROE") and not d("0.015")<=pct<=d("0.05")) or nom<=0:
         return "SL должен быть 1.5–5%, номинал > 0"
-    kw=dict(category="linear",symbol=s)
-    try:
-        m=app.market.get_instruments_info(**kw)["result"]["list"][0]
-        t=app.market.get_tickers(**kw)["result"]["list"][0]
-    except Exception:
-        return "Тикер не найден: "+s
-    if m["status"]!="Trading" or m["contractType"]!="LinearPerpetual":
-        return "Контракт не торгуется или не LinearPerpetual"
-    bid,ask=d(t["bid1Price"]),d(t["ask1Price"])
-    if bid<=0 or not 0<=ask/bid-1<=d(".0015"):
-        return "Спред слишком большой"
-    w=app.api.get_wallet_balance(accountType="UNIFIED",coin="USDT")["result"]["list"][0]
-    equity=next(d(x["equity"]) for x in w["coin"] if x["coin"]=="USDT")
-    tick,lot=d(m["priceFilter"]["tickSize"]),m["lotSizeFilter"]
-    step=d(lot["qtyStep"])
-    sl=(bid*(1+pct)/tick).to_integral_value(rounding=ROUND_UP)*tick
-    gap=sl-bid
-    tp=(bid-2*gap)//tick*tick
-    q=min(min(equity,d(1000))*d(".0025")/(gap+bid*d(".003")),nom/bid)//step*step
-    if tp<=0 or not d(lot["minOrderQty"])<=q<=d(lot["maxMktOrderQty"]) or q*bid<d(lot["minNotionalValue"]):
-        return "Объём вне лимитов биржи"
-    box.update(s=s,z=(bid,sl,tp,q),ts=time.time())
-    return (f"SHORT {s}\nВход ~{bid} · SL {sl} · TP {tp}\nОбъём {q} (~{q*bid:.1f} USDT), плечо 3x\n"
-            f"Риск ~{q*(gap+bid*d('.003')):.2f} USDT\nПодтвердить: /yes (действует 60 с)")
+    z,err=build_plan(app,s,pct,nom)
+    if err:
+        return err
+    bid,sl,tp,q=z
+    box.update(s=s,z=z,ts=time.time())
+    return (f"{app.label} · SHORT {s}\nВход ~{bid} · SL {sl} · TP {tp}\nОбъём {q} (~{q*bid:.0f} USDT), плечо {app.env('LEVERAGE') or 3}x\n"
+            f"Убыток по SL ~{q*(sl-bid):.0f} USDT · прибыль по TP ~{q*(bid-tp):.0f} USDT\n"
+            f"Подтвердить: /yes (действует 60 с)")
 
 def manual_go(db,app,box):
     if not box or time.time()-box["ts"]>60:
@@ -129,13 +158,16 @@ def manual_go(db,app,box):
     s,z=box["s"],box["z"]
     box.clear()
     if app.positions():
-        return "DEMO: счёт занят"
+        return app.label+": счёт занят"
+    g=guard(db,app)
+    if g:
+        return app.label+": "+g
     now=time.time()
     tag="obm"+str(int(now*1000))
     with db:
         db.execute("begin immediate")
         if db.execute("select 1 from orders where state!='CLOSED'").fetchone():
-            return "DEMO: есть несверенный ордер"
+            return app.label+": есть несверенный ордер"
         db.execute("insert into orders values(?,?,?,'PENDING',?,null,null)",
                    (tag,s,now,json.dumps(list(map(str,z)))))
     try:
@@ -143,6 +175,30 @@ def manual_go(db,app,box):
         fill=app.execute(s,q,sl,tp,tag)
         with db:
             db.execute("update orders set state='OPEN',fill=? where tag=?",(json.dumps(fill),tag))
-        return "DEMO: вход "+fill["avgPrice"]
+        return app.label+": вход "+fill["avgPrice"]
     except Exception as e:
-        return "DEMO PENDING: проверьте ордера вручную. "+type(e).__name__+" "+str(e)
+        return app.label+" PENDING: проверьте ордера вручную. "+type(e).__name__+" "+str(e)
+
+
+def guard(db,app):
+    lim=app.env("DAILY_LOSS_LIMIT")
+    if not lim:
+        return None
+    start=int(time.time())//86400*86400*1000
+    pnl=0.0
+    for (c,) in db.execute("select closed from orders where state='CLOSED'"):
+        x=json.loads(c)
+        if int(x.get("updatedTime",0))>=start:
+            pnl+=float(x["closedPnl"])
+    if pnl<=-float(lim):
+        return f"дневной лимит убытка достигнут ({pnl:.2f} USDT)"
+
+def close_position(app,s):
+    ps=[p for p in app.positions() if p["symbol"]==s]
+    if not ps:
+        return "Позиции по "+s+" нет"
+    p=ps[0]
+    side="Buy" if p["side"]=="Sell" else "Sell"
+    app.api.place_order(category="linear",symbol=s,side=side,orderType="Market",
+                        qty=p["size"],reduceOnly=True,positionIdx=0)
+    return "Заявка на закрытие отправлена: "+s

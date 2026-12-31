@@ -1,4 +1,4 @@
-"""Read-only scanner. No order methods."""
+"""Scanner and Telegram panel. In --auto mode it can place Demo orders."""
 import sqlite3
 import extras
 import research
@@ -6,8 +6,10 @@ import time
 from datetime import datetime,timezone,timedelta
 from statistics import mean
 
+
 def clock():
     return datetime.now(timezone(timedelta(hours=3))).strftime("%d.%m %H:%M:%S МСК")
+
 
 def indicators(b):
     p=[float(k[4]) for k in b]
@@ -28,9 +30,11 @@ def indicators(b):
         return 100*(w[-1]-min(w))/(max(w)-min(w)) if max(w)>min(w) else 50
     return mfi,mean(stoch(r[i-14:i]) for i in range(len(r)-2,len(r)+1))
 
+
 def allowed(u,owner):
     m=u.get("message",{})
     return owner>0 and m.get("chat",{}).get("type")=="private" and m["chat"].get("id")==owner and m.get("from",{}).get("id")==owner
+
 
 def context(t,oi,btc):
     reasons=[]
@@ -40,12 +44,14 @@ def context(t,oi,btc):
     if not 0<=float(t["ask1Price"])/float(t["bid1Price"])-1<=.0015: reasons.append("спред")
     return reasons
 
+
 def momentum(a):
     old=max(range(30,40),key=lambda i:a[i][2])
     new=max(range(40,len(a)),key=lambda i:a[i][2])
     higher=a[new][2]>a[old][2]
     return (higher and indicators(a[:new+1])[0]<indicators(a[:old+1])[0],
             higher and a[new][5]<a[old][5]*3/4)
+
 
 def analyze(app,t,now,btc,plans=None):
     s=t["symbol"]
@@ -94,6 +100,7 @@ def analyze(app,t,now,btc,plans=None):
           f"\n🕐 {clock()}\n"+("SHORT подтверждён" if ready else "Наблюдение")+" · без ордера")
     return card,ready
 
+
 def scan(app,plans,db):
     now=int(app.market.get_server_time()["time"])
     b=app.candles("BTCUSDT",5,now)
@@ -118,6 +125,7 @@ def scan(app,plans,db):
         if card:
             yield t["symbol"],card,ready
 
+
 def run(app,auto=False):
     owner=int(app.env("TG_CHAT_ID") or 0)
     if owner<=0 or not app.env("TG_TOKEN"):
@@ -125,14 +133,44 @@ def run(app,auto=False):
     db=sqlite3.connect(app.ROOT/"panel.db")
     db.execute("create table if not exists events(s text,ready integer,ts real,card text)")
     extras.init(db)
+    manual={}
     plans={}
     next_check=0
     keys=[["Статус","Кандидаты"],["Баланс","Позиции"],["Сигналы","Журнал"],["Настройки","Интервал 60/180"],["Пример сигнала"],["Пауза","Продолжить"]]
-    def send(text,link=None):
+    def send(text,link=None,confirm=None):
         markup={"keyboard":keys,"resize_keyboard":True}
         if link:
-            markup={"inline_keyboard":[[{"text":"Открыть Bybit","url":"https://www.bybit.com/trade/usdt/"+link}]]}
+            rows=[[{"text":"Открыть Bybit","url":"https://www.bybit.com/trade/usdt/"+link}]]
+            if auto:
+                rows.append([{"text":f"🔻 SHORT SL {p}%","callback_data":f"p|{link}|{p}"} for p in (2,3,5)])
+            markup={"inline_keyboard":rows}
+        elif confirm:
+            markup={"inline_keyboard":[[{"text":"✅ Подтвердить","callback_data":"y|"+confirm},
+                                         {"text":"❌ Отмена","callback_data":"n|"+confirm}]]}
         app.tg("sendMessage",chat_id=owner,text=text,reply_markup=markup)
+    def on_button(q):
+        if q.get("from",{}).get("id")!=owner or q.get("message",{}).get("chat",{}).get("id")!=owner:
+            return
+        try:
+            app.tg("answerCallbackQuery",callback_query_id=q["id"])
+        except Exception:
+            pass
+        if not auto:
+            return send("Только в режиме --auto")
+        act,_,rest=q.get("data","").partition("|")
+        sym,_,pct=rest.partition("|")
+        if act=="p":
+            text=research.manual_plan(app,manual,f"/short {sym} {pct}")
+            send(text,confirm=sym if manual else None)
+        elif act=="y":
+            if manual.get("s")!=sym:
+                manual.clear()
+                send("План устарел. Нажмите SHORT на свежей карточке или отправьте /short")
+            else:
+                send(research.manual_go(db,app,manual))
+        elif act=="n":
+            manual.clear()
+            send("Отменено")
     keys.append(["Статистика","За сутки"])
     offset=0
     paused=db.execute("pragma user_version").fetchone()[0]==1
@@ -143,8 +181,11 @@ def run(app,auto=False):
     send("ОБВАЛ 1.0 · "+("АВТО DEMO. " if auto else "Наблюдение. ")+("Пауза" if paused else "Сканер включён"))
     while True:
         try:
-            for u in app.tg("getUpdates",offset=offset,timeout=0 if it else 3,allowed_updates=["message"]):
+            for u in app.tg("getUpdates",offset=offset,timeout=0 if it else 3,allowed_updates=["message","callback_query"]):
                 offset=u["update_id"]+1
+                if "callback_query" in u:
+                    on_button(u["callback_query"])
+                    continue
                 if not allowed(u,owner):
                     continue
                 cmd=u["message"].get("text","")
@@ -155,6 +196,11 @@ def run(app,auto=False):
                     due=0
                 if cmd=="За сутки":
                     send(research.daily(db))
+                elif cmd.startswith("/short"):
+                    text=research.manual_plan(app,manual,cmd) if auto else "Только в режиме --auto"
+                    send(text,confirm=manual.get("s") if auto and manual else None)
+                elif cmd=="/yes":
+                    send(research.manual_go(db,app,manual) if auto else "Только в режиме --auto")
                 elif cmd=="Статистика":
                     send(research.stats(db))
                 elif cmd=="Кандидаты":
@@ -222,7 +268,7 @@ def run(app,auto=False):
                         db.execute("update events set card=? where rowid=(select max(rowid) from events where s=?)",(c,s))
                     send(c,s)
         except Exception as e:
-            status="Ошибка "+type(e).__name__
+            status="Ошибка "+type(e).__name__+" "+str(e)
             print(status,flush=True)
             it=None
             due=time.monotonic()+30

@@ -1,10 +1,13 @@
 import os, sys, time, sqlite3
+os.environ["NO_PROXY"] = "bybit.com,.bybit.com,api.bybit.com,api-demo.bybit.com"
 from decimal import Decimal as D, ROUND_UP
 from pathlib import Path
 import requests
 import research
 from dotenv import load_dotenv
 from pybit.unified_trading import HTTP
+from pybit.exceptions import InvalidRequestError
+
 
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env", override=True)
@@ -12,14 +15,33 @@ env = os.getenv
 demo = env("MODE") == "demo"
 market = HTTP(timeout=8)
 
+
+def ensure_leverage(symbol, lev="3"):
+    try:
+        api.set_leverage(category="linear", symbol=symbol,
+                         buyLeverage=lev, sellLeverage=lev)
+    except InvalidRequestError as e:
+        if getattr(e, "status_code", None) != 110043:
+            raise
+
+
 def tg(method, **data):
     if not env("TG_TOKEN"):
         raise SystemExit("Telegram: заполните TG_TOKEN")
-    try:
-        r = requests.post("https://api.telegram.org/bot"+env("TG_TOKEN","")+"/"+method,
-                          json=data, timeout=(10,15)).json()
-    except (requests.RequestException, ValueError) as e:
-        raise RuntimeError("Telegram: "+type(e).__name__) from None
+    proxy = env("TG_PROXY")
+    proxies = {"http": proxy, "https": proxy} if proxy else None
+    url = "https://api.telegram.org/bot"+env("TG_TOKEN","")+"/"+method
+    last = None
+    for n in range(3):
+        try:
+            r = requests.post(url, json=data, timeout=(10,40), proxies=proxies).json()
+            break
+        except (requests.RequestException, ValueError) as e:
+            last = e
+            time.sleep(1+n)
+    else:
+        print("Telegram detail:", repr(last)[:300], flush=True)
+        raise RuntimeError("Telegram: "+type(last).__name__) from None
     if not r["ok"]:
         raise RuntimeError("Telegram: код "+str(r.get("error_code")))
     return r["result"]
@@ -81,6 +103,7 @@ def execute(s,q,sl,tp,tag):
         raise RuntimeError("busy")
     if api.get_account_info()["result"]["marginMode"]!="ISOLATED_MARGIN":
         raise RuntimeError("isolated")
+    ensure_leverage(s)
     p = api.get_positions(**kw)["result"]["list"]
     if len(p)!=1 or p[0]["positionIdx"]!=0 or D(p[0]["leverage"])!=3:
         raise RuntimeError("one-way 3x")

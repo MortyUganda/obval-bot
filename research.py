@@ -80,3 +80,69 @@ def enter(db,app,s,z):
         return "DEMO: вход "+fill["avgPrice"]
     except Exception as e:
         return "DEMO PENDING: проверьте ордера вручную. Повтор заблокирован. "+type(e).__name__
+
+from decimal import ROUND_UP
+
+def manual_plan(app,box,cmd):
+    box.clear()
+    a=cmd.split()
+    if len(a)<2:
+        return "Формат: /short BTCUSDT [SL% от 1.5 до 5, по умолч. 3] [номинал USDT до 100]"
+    d=app.D
+    s=a[1].upper()
+    try:
+        pct=d(a[2])/100 if len(a)>2 else d("0.03")
+        nom=min(d(a[3]),d(100)) if len(a)>3 else d(100)
+    except Exception:
+        return "Неверные числа"
+    if not d("0.015")<=pct<=d("0.05") or nom<=0:
+        return "SL должен быть 1.5–5%, номинал > 0"
+    kw=dict(category="linear",symbol=s)
+    try:
+        m=app.market.get_instruments_info(**kw)["result"]["list"][0]
+        t=app.market.get_tickers(**kw)["result"]["list"][0]
+    except Exception:
+        return "Тикер не найден: "+s
+    if m["status"]!="Trading" or m["contractType"]!="LinearPerpetual":
+        return "Контракт не торгуется или не LinearPerpetual"
+    bid,ask=d(t["bid1Price"]),d(t["ask1Price"])
+    if bid<=0 or not 0<=ask/bid-1<=d(".0015"):
+        return "Спред слишком большой"
+    w=app.api.get_wallet_balance(accountType="UNIFIED",coin="USDT")["result"]["list"][0]
+    equity=next(d(x["equity"]) for x in w["coin"] if x["coin"]=="USDT")
+    tick,lot=d(m["priceFilter"]["tickSize"]),m["lotSizeFilter"]
+    step=d(lot["qtyStep"])
+    sl=(bid*(1+pct)/tick).to_integral_value(rounding=ROUND_UP)*tick
+    gap=sl-bid
+    tp=(bid-2*gap)//tick*tick
+    q=min(min(equity,d(1000))*d(".0025")/(gap+bid*d(".003")),nom/bid)//step*step
+    if tp<=0 or not d(lot["minOrderQty"])<=q<=d(lot["maxMktOrderQty"]) or q*bid<d(lot["minNotionalValue"]):
+        return "Объём вне лимитов биржи"
+    box.update(s=s,z=(bid,sl,tp,q),ts=time.time())
+    return (f"SHORT {s}\nВход ~{bid} · SL {sl} · TP {tp}\nОбъём {q} (~{q*bid:.1f} USDT), плечо 3x\n"
+            f"Риск ~{q*(gap+bid*d('.003')):.2f} USDT\nПодтвердить: /yes (действует 60 с)")
+
+def manual_go(db,app,box):
+    if not box or time.time()-box["ts"]>60:
+        box.clear()
+        return "Нет актуального плана. Отправьте /short ТИКЕР"
+    s,z=box["s"],box["z"]
+    box.clear()
+    if app.positions():
+        return "DEMO: счёт занят"
+    now=time.time()
+    tag="obm"+str(int(now*1000))
+    with db:
+        db.execute("begin immediate")
+        if db.execute("select 1 from orders where state!='CLOSED'").fetchone():
+            return "DEMO: есть несверенный ордер"
+        db.execute("insert into orders values(?,?,?,'PENDING',?,null,null)",
+                   (tag,s,now,json.dumps(list(map(str,z)))))
+    try:
+        _,sl,tp,q=z
+        fill=app.execute(s,q,sl,tp,tag)
+        with db:
+            db.execute("update orders set state='OPEN',fill=? where tag=?",(json.dumps(fill),tag))
+        return "DEMO: вход "+fill["avgPrice"]
+    except Exception as e:
+        return "DEMO PENDING: проверьте ордера вручную. "+type(e).__name__+" "+str(e)

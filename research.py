@@ -41,17 +41,20 @@ def daily(db):
 
 def reconcile(db,app):
     done=[]
-    for tag,s,ts,state in db.execute("select tag,s,ts,state from orders where state!='CLOSED'").fetchall():
-        if app.positions():
-            continue
-        if state!="OPEN":
+    todo=db.execute("select tag,s,ts,state from orders where state='OPEN'").fetchall()
+    if not todo:
+        return done
+    held={p["symbol"] for p in app.positions()}
+    for tag,s,ts,state in todo:
+        if s in held:
             continue
         rows=app.api.get_closed_pnl(category="linear",symbol=s,startTime=int(ts*1000),limit=50)["result"]["list"]
         fill=json.loads(db.execute("select fill from orders where tag=?",(tag,)).fetchone()[0])
-        if len(rows)==1 and app.D(rows[0]["qty"])==app.D(fill["size"]) and app.D(rows[0]["avgEntryPrice"])==app.D(fill["avgPrice"]):
+        hit=[x for x in rows if app.D(x["qty"])==app.D(fill["size"]) and app.D(x["avgEntryPrice"])==app.D(fill["avgPrice"])]
+        if len(hit)==1:
             with db:
-                db.execute("update orders set state='CLOSED',closed=? where tag=?",(json.dumps(rows[0]),tag))
-            done.append((s,rows[0],tag))
+                db.execute("update orders set state='CLOSED',closed=? where tag=?",(json.dumps(hit[0]),tag))
+            done.append((s,hit[0],tag))
     return done
 
 def build_plan(app,s,pct=None,nom=None):
@@ -101,8 +104,9 @@ def enter(db,app,s,z):
         z,err=build_plan(app,s)
         if err:
             return app.label+": "+err
-    if app.positions():
-        return app.label+": счёт занят"
+    held=app.positions()
+    if len(held)>=app.MAX_POS or any(p["symbol"]==s for p in held):
+        return app.label+": лимит позиций "+str(app.MAX_POS)+" или монета уже в позиции"
     t=app.market.get_tickers(category="linear",symbol=s)["result"]["list"][0]
     bid=d(t["bid1Price"])
     if (abs(bid/z[0]-1)>d(".002") or not 0<=d(t["ask1Price"])/bid-1<=d(".0015")
@@ -117,8 +121,8 @@ def enter(db,app,s,z):
     tag="obv1"+str(int(now*1000))
     with db:
         db.execute("begin immediate")
-        if db.execute("select 1 from orders where state!='CLOSED' or ts>?",(now-86400,)).fetchone():
-            return app.label+": лимит или несверенный ордер"
+        if db.execute("select 1 from orders where state='PENDING'").fetchone():
+            return app.label+": есть несверенный ордер (PENDING)"
         db.execute("insert into orders values(?,?,?,'PENDING',?,null,null)",(tag,s,now,json.dumps(list(map(str,z)))))
     try:
         fill=app.execute(s,q,sl,tp,tag)
@@ -157,8 +161,9 @@ def manual_go(db,app,box):
         return "Нет актуального плана. Отправьте /short ТИКЕР"
     s,z=box["s"],box["z"]
     box.clear()
-    if app.positions():
-        return app.label+": счёт занят"
+    held=app.positions()
+    if len(held)>=app.MAX_POS or any(p["symbol"]==s for p in held):
+        return app.label+": лимит позиций "+str(app.MAX_POS)+" или монета уже в позиции"
     g=guard(db,app)
     if g:
         return app.label+": "+g
@@ -166,7 +171,7 @@ def manual_go(db,app,box):
     tag="obm"+str(int(now*1000))
     with db:
         db.execute("begin immediate")
-        if db.execute("select 1 from orders where state!='CLOSED'").fetchone():
+        if db.execute("select 1 from orders where state='PENDING'").fetchone():
             return app.label+": есть несверенный ордер"
         db.execute("insert into orders values(?,?,?,'PENDING',?,null,null)",
                    (tag,s,now,json.dumps(list(map(str,z)))))

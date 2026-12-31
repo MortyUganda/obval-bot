@@ -73,6 +73,10 @@ def monitor(db,app):
             return f"Виртуальный SHORT {s}: {state}, наблюдаемая цена {p}. Без ордера."
 
 def risk(app,t,meta,signal):
+    if getattr(app,"api",None) is not None and app.env("SL_ROE") and app.env("TP_ROE") and app.env("NOMINAL_PCT"):
+        import research
+        z,_=research.build_plan(app,t["symbol"])
+        return z
     price=D(str(t["bid1Price"]))
     lot=meta["lotSizeFilter"]
     z=app.plan(price,signal[1],D(meta["priceFilter"]["tickSize"]),D(lot["qtyStep"]),D(1000))
@@ -80,7 +84,7 @@ def risk(app,t,meta,signal):
         q,sl,tp=z
         if D(lot["minOrderQty"])<=q<=D(lot["maxMktOrderQty"]) and q*price>=D(lot["minNotionalValue"]):
             return price,sl,tp,q
-
+        
 def private(app,cmd):
     client=app.demo_client()
     if cmd=="Баланс":

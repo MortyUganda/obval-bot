@@ -13,6 +13,13 @@ ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env", override=True)
 env = os.getenv
 demo = env("MODE") == "demo"
+live = env("MODE") == "live"
+trading = demo or live
+label = "LIVE" if live else "DEMO"
+ENDPOINT = "https://api.bybit.com" if live else "https://api-demo.bybit.com"
+LEV = D(env("LEVERAGE") or 3)
+MAX_POS = int(env("MAX_POSITIONS") or 3)
+MARGIN = env("MARGIN_MODE") or "ISOLATED_MARGIN"
 market = HTTP(timeout=8)
 
 
@@ -52,11 +59,12 @@ def notify(msg):
         try:
             tg("sendMessage", chat_id=env("TG_CHAT_ID"), text=msg)
         except RuntimeError as e:
-            if demo:
+            if trading:
                 raise
             print(str(e), "Наблюдение продолжается без уведомления.")
 
 def candles(symbol, minutes, now):
+    time.sleep(0.3)
     rows = market.get_kline(category="linear", symbol=symbol, interval=str(minutes),
                             limit=55)["result"]["list"]
     step = minutes*60000
@@ -96,26 +104,27 @@ def positions():
             limit=200)["result"]["list"] if D(p["size"])]
 
 def execute(s,q,sl,tp,tag):
-    if api.endpoint!="https://api-demo.bybit.com":
+    if api.endpoint!=ENDPOINT or (live and env("LIVE_CONFIRM")!="YES_REAL_MONEY"):
         raise RuntimeError("blocked")
     kw = dict(category="linear",symbol=s)
-    if positions() or api.get_open_orders(category="linear",settleCoin="USDT")["result"]["list"]:
+    held = positions()
+    if len(held)>=MAX_POS or any(x["symbol"]==s for x in held) or api.get_open_orders(**kw)["result"]["list"]:
         raise RuntimeError("busy")
-    if api.get_account_info()["result"]["marginMode"]!="ISOLATED_MARGIN":
+    if api.get_account_info()["result"]["marginMode"]!=MARGIN:
         raise RuntimeError("isolated")
-    ensure_leverage(s)
+    ensure_leverage(s, str(LEV))
     p = api.get_positions(**kw)["result"]["list"]
-    if len(p)!=1 or p[0]["positionIdx"]!=0 or D(p[0]["leverage"])!=3:
-        raise RuntimeError("one-way 3x")
+    if len(p)!=1 or p[0]["positionIdx"]!=0 or D(p[0]["leverage"])!=LEV:
+        raise RuntimeError("one-way lev")
     order=api.place_order(**kw,side="Sell",orderType="Market",qty=str(q),positionIdx=0,
         orderLinkId=tag,stopLoss=str(sl),takeProfit=str(tp),tpslMode="Full",
         slTriggerBy="MarkPrice",tpTriggerBy="MarkPrice")
     for _ in range(5):
         time.sleep(1)
-        ps = positions()
+        ps = [x for x in positions() if x["symbol"]==s]
         if ps:
             p=ps[0]
-            if p["symbol"]!=s or p["side"]!="Sell":
+            if p["side"]!="Sell":
                 raise RuntimeError("unexpected")
             history=api.get_order_history(**kw,orderId=order["result"]["orderId"])["result"]["list"]
             if not history:
@@ -182,18 +191,31 @@ def retry_read(fn, **kw):
                 raise
             time.sleep(2**n)
 
+_client = None
+
 def demo_client():
-    if not env("BYBIT_KEY") or not env("BYBIT_SECRET"):
-        raise SystemExit("Заполните BYBIT_KEY и BYBIT_SECRET в .env")
-    client=HTTP(demo=True,testnet=False,api_key=env("BYBIT_KEY"),api_secret=env("BYBIT_SECRET"),
-                force_retry=False,max_retries=1,timeout=20)
-    if client.endpoint!="https://api-demo.bybit.com":
-        raise SystemExit("Адрес не соответствует Demo")
+    global _client
+    if _client is not None:
+        return _client
+    if live:
+        key, secret = env("BYBIT_LIVE_KEY"), env("BYBIT_LIVE_SECRET")
+        if not key or not secret:
+            raise SystemExit("Заполните BYBIT_LIVE_KEY и BYBIT_LIVE_SECRET в .env")
+        client=HTTP(testnet=False,demo=False,api_key=key,api_secret=secret,
+                    force_retry=False,max_retries=1,timeout=20)
+    else:
+        if not env("BYBIT_KEY") or not env("BYBIT_SECRET"):
+            raise SystemExit("Заполните BYBIT_KEY и BYBIT_SECRET в .env")
+        client=HTTP(demo=True,testnet=False,api_key=env("BYBIT_KEY"),api_secret=env("BYBIT_SECRET"),
+                    force_retry=False,max_retries=1,timeout=20)
+    if client.endpoint!=ENDPOINT:
+        raise SystemExit("Адрес не соответствует режиму "+label)
+    _client=client
     return client
 
 def account(client):
     info=retry_read(client.get_account_info)["result"]
-    print("Bybit DEMO: авторизация успешна. Маржа:",info["marginMode"])
+    print("Bybit "+label+": авторизация успешна. Маржа:",info["marginMode"])
     wallet=retry_read(client.get_wallet_balance,accountType="UNIFIED",coin="USDT")["result"]["list"][0]
     coin=next((c for c in wallet["coin"] if c["coin"]=="USDT"),{})
     print("USDT баланс:",coin.get("walletBalance") or "нет данных",
@@ -225,12 +247,20 @@ def main():
         if not demo or env("AUTO_DEMO")!="YES":
             raise SystemExit("Нужны MODE=demo и AUTO_DEMO=YES")
         api=demo_client()
-        if api.get_account_info()["result"]["marginMode"]!="ISOLATED_MARGIN":
-            raise SystemExit("Нужен отдельный изолированный Demo")
+        if api.get_account_info()["result"]["marginMode"]!=MARGIN:
+            raise SystemExit("Режим маржи счёта должен быть "+MARGIN+" (отдельный Demo)")
+        import panel
+        return panel.run(sys.modules[__name__],True)
+    if args==["--live"]:
+        if not live or env("AUTO_LIVE")!="YES" or env("LIVE_CONFIRM")!="YES_REAL_MONEY":
+            raise SystemExit("Нужны MODE=live, AUTO_LIVE=YES и LIVE_CONFIRM=YES_REAL_MONEY")
+        api=demo_client()
+        if api.get_account_info()["result"]["marginMode"]!=MARGIN:
+            raise SystemExit("Режим маржи счёта должен быть "+MARGIN)
         import panel
         return panel.run(sys.modules[__name__],True)
     if args and args not in ([x] for x in ("--account","--telegram","--diag","--chat","--test","--once")):
-        raise SystemExit("Укажите один параметр: --account --telegram --diag --chat --test --once")
+        raise SystemExit("Укажите один параметр: --auto --live --account --telegram --diag --chat --test --once")
     if args==["--account"]:
         try:
             account(demo_client())
@@ -262,10 +292,10 @@ def main():
         tg("sendMessage",chat_id=env("TG_CHAT_ID"),text="ОБВАЛ: связь установлена")
         print("OK")
         return
-    if env("MODE","watch") not in ("watch","demo"):
+    if env("MODE","watch") not in ("watch","demo","live"):
         raise ValueError("mode")
-    if demo:
-        raise SystemExit("Торговля только через --auto")
+    if trading:
+        raise SystemExit("Торговля только через --auto или --live")
     db=sqlite3.connect(ROOT/("demo.db" if demo else "watch.db"))
     db.execute("create table if not exists signals(tag text primary key,s text,ts integer)")
     notify("ОБВАЛ: "+("DEMO" if demo else "наблюдение"))
@@ -281,13 +311,13 @@ if __name__=="__main__":
         main()
     except Exception as e:
         msg="Остановка: "+type(e).__name__+". Проверьте настройки, доступ к API, позиции и ордера."
-        if isinstance(e,RuntimeError) and str(e) in ("account","one-way 3x","busy","protection","unknown fill","isolated"):
+        if isinstance(e,RuntimeError) and str(e) in ("account","one-way lev","busy","protection","unknown fill","isolated"):
             msg+=" "+str(e)
         if isinstance(e,RuntimeError) and str(e).startswith("Telegram:"):
             print(str(e))
         else:
             print(msg)
-            if demo and "--chat" not in sys.argv and "--test" not in sys.argv:
+            if trading and "--chat" not in sys.argv and "--test" not in sys.argv:
                 try:
                     tg("sendMessage",chat_id=env("TG_CHAT_ID"),text=msg)
                 except Exception:

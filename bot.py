@@ -38,20 +38,26 @@ def tg(method, **data):
     proxy = env("TG_PROXY")
     proxies = {"http": proxy, "https": proxy} if proxy else None
     url = "https://api.telegram.org/bot"+env("TG_TOKEN","")+"/"+method
-    last = None
-    for n in range(3):
-        try:
-            r = requests.post(url, json=data, timeout=(10,40), proxies=proxies).json()
-            break
-        except (requests.RequestException, ValueError) as e:
-            last = e
-            time.sleep(1+n)
-    else:
-        print("Telegram detail:", repr(last)[:300], flush=True)
-        raise RuntimeError("Telegram: "+type(last).__name__) from None
-    if not r["ok"]:
-        raise RuntimeError("Telegram: код "+str(r.get("error_code")))
-    return r["result"]
+    for attempt in range(3):
+        last = None
+        for n in range(3):
+            try:
+                r = requests.post(url, json=data, timeout=(10,40), proxies=proxies).json()
+                break
+            except (requests.RequestException, ValueError) as e:
+                last = e
+                time.sleep(1+n)
+        else:
+            print("Telegram detail:", repr(last)[:300], flush=True)
+            raise RuntimeError("Telegram: "+type(last).__name__) from None
+        if r["ok"]:
+            return r["result"]
+        code = r.get("error_code")
+        if code in (429,500,502,503,504) and attempt<2:
+            wait = int((r.get("parameters") or {}).get("retry_after") or 2)
+            time.sleep(min(wait,15)+1)
+            continue
+        raise RuntimeError("Telegram: код "+str(code)+": "+str(r.get("description",""))[:150])
 
 def notify(msg):
     print(msg, flush=True)
@@ -59,9 +65,7 @@ def notify(msg):
         try:
             tg("sendMessage", chat_id=env("TG_CHAT_ID"), text=msg)
         except RuntimeError as e:
-            if trading:
-                raise
-            print(str(e), "Наблюдение продолжается без уведомления.")
+            print(str(e), "Работа продолжается без уведомления.", flush=True)
 
 def candles(symbol, minutes, now):
     time.sleep(0.3)

@@ -39,8 +39,72 @@ def daily(db):
     return (f"24ч · карточек {signals}\nВиртуальные: закрыто {len(vals)}, PnL {sum(vals):.2f} USDT"
             f"\nDEMO: закрыто {len(pnl)}, PnL {sum(pnl):.2f} USDT")
 
+_warned=set()
+PRE_ORDER={"blocked","busy","isolated","one-way lev"}
+
+def note(app,text):
+    try:
+        app.notify(text)
+    except Exception:
+        print(text,flush=True)
+
+def settle_pending(db,app,min_age=60,only=None):
+    sql="select tag,s from orders where state='PENDING' and ts<=?"
+    args=[time.time()-min_age]
+    if only:
+        sql+=" and tag=?"
+        args.append(only)
+    rows=db.execute(sql,args).fetchall()
+    if not rows:
+        return None
+    held={p["symbol"]:p for p in app.positions()}
+    res=None
+    for tag,s in rows:
+        kw=dict(category="linear",symbol=s,orderLinkId=tag)
+        if app.api.get_open_orders(**kw)["result"]["list"]:
+            res="open_order"
+            continue
+        hist=app.api.get_order_history(**kw)["result"]["list"]
+        filled=any(app.D(h.get("cumExecQty") or 0)>0 for h in hist)
+        pos=held.get(s)
+        if not filled:
+            with db:
+                db.execute("delete from orders where tag=? and state='PENDING'",(tag,))
+            res="removed"
+            print("PENDING снят:",s,tag,"(ордер не исполнялся)",flush=True)
+        elif pos and pos["side"]=="Sell":
+            with db:
+                db.execute("update orders set state='OPEN',fill=? where tag=?",(json.dumps(pos),tag))
+            res="adopted"
+            msg=app.label+": "+s+" ордер исполнен, позиция сверена"
+            if not pos.get("stopLoss") or not pos.get("takeProfit"):
+                msg+=". ВНИМАНИЕ: у позиции нет SL или TP, проверьте вручную"
+            note(app,msg)
+        else:
+            res="manual"
+            if tag not in _warned:
+                _warned.add(tag)
+                note(app,app.label+": "+s+" ордер исполнен, но открытой позиции нет. Проверьте историю сделок вручную ("+tag+")")
+    return res
+
+def fail(db,app,tag,e):
+    why=type(e).__name__+" "+str(e)[:200]
+    res=None
+    if isinstance(e,RuntimeError) and str(e) in PRE_ORDER:
+        try:
+            res=settle_pending(db,app,0,tag)
+        except Exception:
+            pass
+    if res=="removed":
+        return app.label+": вход не выполнен, ордер не размещён. "+why
+    return app.label+" PENDING: статус будет сверен автоматически (до 1–2 минут). "+why
+
 def reconcile(db,app):
     done=[]
+    try:
+        settle_pending(db,app)
+    except Exception as e:
+        print("Сверка PENDING:",type(e).__name__,str(e)[:150],flush=True)
     todo=db.execute("select tag,s,ts,state from orders where state='OPEN'").fetchall()
     if not todo:
         return done
@@ -130,7 +194,7 @@ def enter(db,app,s,z):
             db.execute("update orders set state='OPEN',fill=? where tag=?",(json.dumps(fill),tag))
         return app.label+": вход "+fill["avgPrice"]
     except Exception as e:
-        return app.label+" PENDING: проверьте ордера вручную. Повтор заблокирован. "+type(e).__name__+" "+str(e)
+        return fail(db,app,tag,e)
 
 def manual_plan(app,box,cmd):
     box.clear()
@@ -182,7 +246,7 @@ def manual_go(db,app,box):
             db.execute("update orders set state='OPEN',fill=? where tag=?",(json.dumps(fill),tag))
         return app.label+": вход "+fill["avgPrice"]
     except Exception as e:
-        return app.label+" PENDING: проверьте ордера вручную. "+type(e).__name__+" "+str(e)
+        return fail(db,app,tag,e)
 
 
 def guard(db,app):
@@ -207,3 +271,33 @@ def close_position(app,s):
     app.api.place_order(category="linear",symbol=s,side=side,orderType="Market",
                         qty=p["size"],reduceOnly=True,positionIdx=0)
     return "Заявка на закрытие отправлена: "+s
+
+
+def test_request(app,box,s="BTCUSDT"):
+    box.clear()
+    d=app.D
+    kw=dict(category="linear",symbol=s)
+    try:
+        m=app.market.get_instruments_info(**kw)["result"]["list"][0]
+        t=app.market.get_tickers(**kw)["result"]["list"][0]
+    except Exception:
+        return "Тикер не найден: "+s
+    if m["status"]!="Trading" or m["contractType"]!="LinearPerpetual":
+        return "Контракт не торгуется"
+    bid,ask=d(t["bid1Price"]),d(t["ask1Price"])
+    if bid<=0 or not 0<=ask/bid-1<=d(".0015"):
+        return "Спред слишком большой"
+    tick,lot=d(m["priceFilter"]["tickSize"]),m["lotSizeFilter"]
+    step=d(lot["qtyStep"])
+    sl=(bid*d("1.015")/tick).to_integral_value(rounding=ROUND_UP)*tick
+    tp=(bid*d("0.99"))//tick*tick
+    q=max(d(lot["minOrderQty"]),(d(lot["minNotionalValue"])*d("1.2")/bid/step).to_integral_value(rounding=ROUND_UP)*step)
+    cap=d(app.env("TEST_MAX_NOMINAL") or 150)
+    if q>d(lot["maxMktOrderQty"]) or q*bid>cap:
+        return f"Минимальный лот {s} ~{q*bid:.0f} USDT больше лимита теста {cap} USDT (TEST_MAX_NOMINAL в .env)"
+    box.update(s=s,z=(bid,sl,tp,q),ts=time.time())
+    lev=app.env("LEVERAGE") or 3
+    return (f"{app.label} · ТЕСТ SHORT {s}\nВход ~{bid} · SL {sl} (+1,5%) · TP {tp} (-1%)\n"
+            f"Объём {q} (~{q*bid:.0f} USDT), плечо {lev}x\n"
+            f"Убыток по SL ~{q*(sl-bid):.2f} USDT · прибыль по TP ~{q*(bid-tp):.2f} USDT (без комиссий)\n"
+            f"Подтвердите кнопкой (действует 60 с)")

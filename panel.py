@@ -146,7 +146,7 @@ def run(app,auto=False):
     plans={}
     next_check=0
     keys=[["📊 Сводка","📈 Позиции"],["🧾 Сделки","🏆 Статистика"],["🔎 Кандидаты","📡 Сигналы"],
-          ["⚙️ Настройки","⏱ Интервал 60/180"],["📒 Журнал","🗓 За сутки"],["⏸ Пауза","▶️ Продолжить"]]
+          ["⚙️ Настройки","⏱ Интервал 60/180"],["📒 Журнал","🗓 За сутки"],["⏸ Пауза","▶️ Продолжить"],["🧪 Тест BTC SHORT"]]
     def send(text,link=None,confirm=None,html=False,rows=None):
         markup={"keyboard":keys,"resize_keyboard":True}
         if link:
@@ -166,7 +166,10 @@ def run(app,auto=False):
         data=dict(chat_id=owner,text=text,reply_markup=markup)
         if html:
             data.update(parse_mode="HTML",disable_web_page_preview=True)
-        app.tg("sendMessage",**data)
+        try:
+            app.tg("sendMessage",**data)
+        except RuntimeError as e:
+            print("Сообщение не отправлено:",e,flush=True)
     def private(fn,*args):
         try:
             return fn(app,app.demo_client(),*args)
@@ -220,6 +223,10 @@ def run(app,auto=False):
                 if not allowed(u,owner):
                     continue
                 cmd=u["message"].get("text","")
+                if cmd in ("/test","🧪 Тест BTC SHORT"):
+                    text=research.test_request(app,manual) if auto else "Только в режимах --auto и --live"
+                    send(text,confirm=manual.get("s") if auto and manual else None)
+                    continue
                 act=ui.action(cmd)
                 if act in ("pause","resume"):
                     paused=act=="pause"
